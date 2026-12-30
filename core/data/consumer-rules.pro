@@ -1,0 +1,1 @@
+-keep class com.creamini.core.model.** { *; }

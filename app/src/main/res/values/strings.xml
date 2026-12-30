@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Creamini</string>
+    <string name="tab_memo">Memos</string>
+    <string name="tab_todo">Todos</string>
+    <string name="tab_ai_chat">AI Chats</string>
+    <string name="tab_calendar">Calendar</string>
+    <string name="shortcut_new_memo">New Memo</string>
+    <string name="shortcut_new_todo">New Todo</string>
+    <string name="shortcut_new_event">New Event</string>
+    <string name="shortcut_import_md">Import AI .md</string>
+    <string name="widget_today_todos">Creamini · Today\'s Todos</string>
+    <string name="widget_pinned_note">Creamini · Pinned Memo</string>
+    <string name="widget_calendar">Creamini · Calendar &amp; Agenda</string>
+    <string name="widget_quick_capture">Creamini · Quick Capture</string>
+</resources>

@@ -1,0 +1,1165 @@
+package com.creamini.core.data
+
+import com.creamini.core.data.db.ChineseTokenizer
+import com.creamini.core.data.di.DataModule
+import com.creamini.core.data.markdown.MarkdownImportUtils
+import com.creamini.core.data.markdown.RichDocConverter
+import com.creamini.core.data.reminder.ReminderHealthStatus
+import com.creamini.core.data.sync.MergeDecision
+import com.creamini.core.data.sync.SyncCrypto
+import com.creamini.core.data.sync.ThreeWayMergeLogic
+import com.creamini.core.data.sync.WebDavClient
+import com.creamini.core.data.sync.WebDavConfig
+import com.creamini.core.model.AppLanguage
+import com.creamini.core.model.AppPreferences
+import com.creamini.core.model.CustomFontInfo
+import com.creamini.core.model.DayThemePreference
+import com.creamini.core.model.FontPreset
+import com.creamini.core.model.HighlightColorKey
+import com.creamini.core.model.LaunchTab
+import com.creamini.core.model.LockTimeoutOption
+import com.creamini.core.model.MarkdownRenderSettings
+import com.creamini.core.model.NoteLayoutMode
+import com.creamini.core.model.NoteSortOrder
+import com.creamini.core.model.NoteType
+import com.creamini.core.model.RichBlock
+import com.creamini.core.model.RichDocument
+import com.creamini.core.model.SyncMode
+import com.creamini.core.model.TextSpanStyle
+import com.creamini.core.model.ThemeMode
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import okhttp3.Credentials
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import java.nio.charset.Charset
+import java.security.GeneralSecurityException
+
+/**
+ * Unit tests for the pure-JVM logic in :core:data: FTS Chinese tokenizer, rich-document converters,
+ * markdown import helpers, sync crypto, three-way merge decisions and the WebDAV client.
+ */
+class CoreDataLogicTest {
+
+    // ---------------------------------------------------------------------------------------------
+    // ChineseTokenizer
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    fun tokenizeForIndex_singleChineseCharacter_emitsUnigramOnly() {
+        assertEquals("春", ChineseTokenizer.tokenizeForIndex("春"))
+    }
+
+    @Test
+    fun tokenizeForIndex_twoChineseCharacters_emitsUnigramAndBigram() {
+        assertEquals("春 春节 节", ChineseTokenizer.tokenizeForIndex("春节"))
+    }
+
+    @Test
+    fun tokenizeForIndex_fourChineseCharacters_emitsUnigramsAndOverlappingBigrams() {
+        assertEquals(
+            "春 春节 节 节快 快 快乐 乐",
+            ChineseTokenizer.tokenizeForIndex("春节快乐")
+        )
+    }
+
+    @Test
+    fun tokenizeForIndex_mixedChineseAndEnglish_lowercasesLatinAndKeepsWordsWhole() {
+        assertEquals(
+            "hello 世 世界 界 2025",
+            ChineseTokenizer.tokenizeForIndex("Hello 世界 2025")
+        )
+        assertEquals(
+            "abc 中 中文 文",
+            ChineseTokenizer.tokenizeForIndex("abc中文")
+        )
+    }
+
+    @Test
+    fun tokenizeForIndex_blankOrPunctuationOnly_returnsEmpty() {
+        assertEquals("", ChineseTokenizer.tokenizeForIndex(""))
+        assertEquals("", ChineseTokenizer.tokenizeForIndex("   \n\t "))
+        assertEquals("", ChineseTokenizer.tokenizeForIndex("，。！？  "))
+    }
+
+    @Test
+    fun tokenizeForIndex_splitsCjkRunsAtPunctuation() {
+        assertEquals(
+            "你 你好 好 世 世界 界",
+            ChineseTokenizer.tokenizeForIndex("你好，世界")
+        )
+    }
+
+    @Test
+    fun buildFtsQuery_handlesOneTwoAndMultiCharacterChinese() {
+        assertEquals("", ChineseTokenizer.buildFtsQuery(""))
+        assertEquals("", ChineseTokenizer.buildFtsQuery("   "))
+        assertEquals("\"春\"", ChineseTokenizer.buildFtsQuery("春"))
+        assertEquals("\"春节\"", ChineseTokenizer.buildFtsQuery("春节"))
+        assertEquals(
+            "\"春节\" AND \"节快\" AND \"快乐\"",
+            ChineseTokenizer.buildFtsQuery("春节快乐")
+        )
+        // Punctuation separates runs: 你好 + 世界 => two bigrams.
+        assertEquals("\"你好\" AND \"世界\"", ChineseTokenizer.buildFtsQuery("你好，世界"))
+    }
+
+    @Test
+    fun buildFtsQuery_mixedEnglishAndChinese_producesPrefixTokens() {
+        assertEquals(
+            "\"hello\"* AND \"世界\" AND \"2025\"*",
+            ChineseTokenizer.buildFtsQuery("Hello 世界 2025")
+        )
+        assertEquals("\"a\"* AND \"春\"", ChineseTokenizer.buildFtsQuery("a 春"))
+        assertEquals("\"todo\"* AND \"清单\"", ChineseTokenizer.buildFtsQuery("TODO 清单"))
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // RichDocConverter: encode / decode / markdown / plain text
+    // ---------------------------------------------------------------------------------------------
+
+    private fun sampleDocument(): RichDocument = RichDocument(
+        version = 1,
+        blocks = listOf(
+            RichBlock.Heading(id = "b1", level = 1, text = "标题"),
+            RichBlock.Paragraph(id = "b2", text = "正文段落"),
+            RichBlock.Quote(id = "b3", text = "引用内容"),
+            RichBlock.BulletItem(id = "b4", text = "项目符号"),
+            RichBlock.OrderedItem(id = "b5", index = 3, text = "有序条目"),
+            RichBlock.ChecklistItem(id = "b6", text = "已完成", checked = true),
+            RichBlock.ChecklistItem(id = "b7", text = "待完成", checked = false),
+            RichBlock.Divider(id = "b8"),
+            RichBlock.ImageBlock(id = "b9", assetId = "img1", localPath = "/media/photo.png", caption = "照片"),
+            RichBlock.AudioBlock(id = "b10", assetId = "aud1", localPath = "/media/voice.m4a", title = "录音", durationMs = 12_000L),
+            RichBlock.SketchBlock(id = "b11", assetId = "sk1", previewPath = "/media/sketch.png", vectorJsonPath = "/media/sketch.json"),
+            RichBlock.LinkCardBlock(id = "b12", url = "https://example.com", title = "示例"),
+            RichBlock.FileAttachmentBlock(
+                id = "b13",
+                assetId = "file1",
+                localPath = "/media/report.pdf",
+                fileName = "report.pdf",
+                mimeType = "application/pdf",
+                sizeBytes = 1024L
+            ),
+            RichBlock.TableBlock(
+                id = "b14",
+                headers = listOf("名称", "数量"),
+                rows = listOf(listOf("苹果", "3"), listOf("香蕉", "5"))
+            )
+        )
+    )
+
+    @Test
+    fun richDoc_encodeDecode_roundTripPreservesAllBlockTypes() {
+        val document = sampleDocument()
+        val encoded = RichDocConverter.encode(document)
+
+        assertTrue("JSON should use the 'kind' discriminator", encoded.contains("\"kind\":\"paragraph\""))
+        assertTrue(encoded.contains("\"kind\":\"checklist_item\""))
+        assertTrue(encoded.contains("\"kind\":\"table\""))
+
+        val decoded = RichDocConverter.decode(encoded)
+        assertEquals(document, decoded)
+        assertEquals(14, decoded.blocks.size)
+    }
+
+    @Test
+    fun richDoc_decode_blankOrRawMarkdown_fallsBackGracefully() {
+        val blank = RichDocConverter.decode("")
+        assertEquals(1, blank.blocks.size)
+        assertTrue(blank.blocks.first() is RichBlock.Paragraph)
+
+        val fromMarkdown = RichDocConverter.decode("# 标题\n\n- [x] 完成")
+        assertEquals(2, fromMarkdown.blocks.size)
+        val heading = fromMarkdown.blocks[0] as RichBlock.Heading
+        assertEquals(1, heading.level)
+        assertEquals("标题", heading.text)
+        val checklist = fromMarkdown.blocks[1] as RichBlock.ChecklistItem
+        assertTrue(checklist.checked)
+        assertEquals("完成", checklist.text)
+    }
+
+    @Test
+    fun richDoc_toMarkdown_rendersAllBlockTypesAndTitle() {
+        val document = RichDocument(
+            blocks = listOf(
+                RichBlock.Heading(id = "h2", level = 2, text = "小节"),
+                RichBlock.Paragraph(id = "p1", text = "普通段落"),
+                RichBlock.Quote(id = "q1", text = "第一行\n第二行"),
+                RichBlock.BulletItem(id = "li1", text = "要点"),
+                RichBlock.OrderedItem(id = "oi1", index = 2, text = "第二条"),
+                RichBlock.ChecklistItem(id = "c1", text = "完成项", checked = true),
+                RichBlock.ChecklistItem(id = "c2", text = "未完成项", checked = false),
+                RichBlock.Divider(id = "d1")
+            )
+        )
+
+        val markdown = RichDocConverter.toMarkdown("我的笔记", document)
+
+        assertTrue(markdown.startsWith("# 我的笔记\n\n"))
+        assertTrue(markdown.contains("## 小节\n\n"))
+        assertTrue(markdown.contains("普通段落\n\n"))
+        assertTrue(markdown.contains("> 第一行\n> 第二行\n\n"))
+        assertTrue(markdown.contains("- 要点\n"))
+        assertTrue(markdown.contains("2. 第二条\n"))
+        assertTrue(markdown.contains("- [x] 完成项\n"))
+        assertTrue(markdown.contains("- [ ] 未完成项\n"))
+        assertTrue(markdown.contains("---\n"))
+    }
+
+    @Test
+    fun richDoc_toMarkdown_rendersTableMediaAndLinkBlocks() {
+        val document = RichDocument(
+            blocks = listOf(
+                RichBlock.TableBlock(
+                    id = "t1",
+                    headers = listOf("A", "B"),
+                    rows = listOf(listOf("1", "2"), listOf("3", "4"))
+                ),
+                RichBlock.ImageBlock(id = "i1", assetId = "a1", localPath = "/storage/emulated/0/Pictures/cat.jpg", caption = "猫"),
+                RichBlock.AudioBlock(id = "a1", assetId = "a2", localPath = "/media/voice.m4a", title = "语音备忘"),
+                RichBlock.SketchBlock(id = "s1", assetId = "a3", previewPath = "/media/sketch.png", vectorJsonPath = "/media/sketch.json"),
+                RichBlock.LinkCardBlock(id = "l1", url = "https://creamini.example", title = "奶油笔记"),
+                RichBlock.FileAttachmentBlock(
+                    id = "f1",
+                    assetId = "a4",
+                    localPath = "/media/doc.pdf",
+                    fileName = "doc.pdf",
+                    mimeType = "application/pdf",
+                    sizeBytes = 42L
+                )
+            )
+        )
+
+        val markdown = RichDocConverter.toMarkdown("", document, relativeMediaDir = "media")
+
+        assertTrue(markdown.contains("| A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n"))
+        assertTrue(markdown.contains("![猫](media/cat.jpg)\n\n"))
+        assertTrue(markdown.contains("[语音备忘](media/voice.m4a)\n\n"))
+        assertTrue(markdown.contains("![Sketch](media/sketch.png)\n\n"))
+        assertTrue(markdown.contains("[奶油笔记](https://creamini.example)\n\n"))
+        assertTrue(markdown.endsWith("[Attachment: doc.pdf](media/doc.pdf)\n"))
+    }
+
+    @Test
+    fun richDoc_toMarkdown_appliesInlineSpanStyles() {
+        fun renderParagraph(text: String, vararg spans: TextSpanStyle): String =
+            RichDocConverter.toMarkdown("", RichDocument(blocks = listOf(RichBlock.Paragraph(text = text, spans = spans.toList()))))
+
+        assertEquals("**Hello** World\n", renderParagraph("Hello World", TextSpanStyle(0, 5, bold = true)))
+        assertEquals("*Hello* World\n", renderParagraph("Hello World", TextSpanStyle(0, 5, italic = true)))
+        assertEquals("~~Hello~~ World\n", renderParagraph("Hello World", TextSpanStyle(0, 5, strikethrough = true)))
+        assertEquals("<u>Hello</u> World\n", renderParagraph("Hello World", TextSpanStyle(0, 5, underline = true)))
+        assertEquals(
+            "<mark>Hello</mark> World\n",
+            renderParagraph("Hello World", TextSpanStyle(0, 5, highlightColorKey = "yellow"))
+        )
+        assertEquals("***Hello*** World\n", renderParagraph("Hello World", TextSpanStyle(0, 5, bold = true, italic = true)))
+        assertEquals(
+            "<mark><u>~~***Hi***~~</u></mark> there\n",
+            renderParagraph(
+                "Hi there",
+                TextSpanStyle(
+                    start = 0,
+                    end = 2,
+                    bold = true,
+                    italic = true,
+                    underline = true,
+                    strikethrough = true,
+                    highlightColorKey = "amber"
+                )
+            )
+        )
+        assertEquals(
+            "**Hello** *World*\n",
+            renderParagraph(
+                "Hello World",
+                TextSpanStyle(0, 5, bold = true),
+                TextSpanStyle(6, 11, italic = true)
+            )
+        )
+        // Out-of-range spans are ignored instead of throwing.
+        assertEquals("Hello\n", renderParagraph("Hello", TextSpanStyle(0, 99, bold = true)))
+    }
+
+    @Test
+    fun richDoc_fromMarkdown_parsesHeadingsListsChecklistsQuotesDividerAndTable() {
+        val markdown = """
+            # Title
+
+            ## Section
+
+            Paragraph line
+
+            > Quote line
+
+            - Bullet one
+            * Bullet two
+            1. First
+            2. Second
+            - [x] Done task
+            - [ ] Open task
+
+            ---
+
+            | Name | Age |
+            | --- | --- |
+            | Alice | 30 |
+            | Bob | 25 |
+        """.trimIndent()
+
+        val document = RichDocConverter.fromMarkdown(markdown)
+        val blocks = document.blocks
+        assertEquals(12, blocks.size)
+
+        assertEquals(RichBlock.Heading::class.java, blocks[0]::class.java)
+        assertEquals(RichBlock.Heading(id = "", level = 1, text = "Title"), (blocks[0] as RichBlock.Heading).copy(id = ""))
+        assertEquals(RichBlock.Heading(id = "", level = 2, text = "Section"), (blocks[1] as RichBlock.Heading).copy(id = ""))
+        assertEquals(RichBlock.Paragraph(id = "", text = "Paragraph line"), (blocks[2] as RichBlock.Paragraph).copy(id = ""))
+        assertEquals(RichBlock.Quote(id = "", text = "Quote line"), (blocks[3] as RichBlock.Quote).copy(id = ""))
+        assertEquals(RichBlock.BulletItem(id = "", text = "Bullet one"), (blocks[4] as RichBlock.BulletItem).copy(id = ""))
+        assertEquals(RichBlock.BulletItem(id = "", text = "Bullet two"), (blocks[5] as RichBlock.BulletItem).copy(id = ""))
+        assertEquals(RichBlock.OrderedItem(id = "", index = 1, text = "First"), (blocks[6] as RichBlock.OrderedItem).copy(id = ""))
+        assertEquals(RichBlock.OrderedItem(id = "", index = 2, text = "Second"), (blocks[7] as RichBlock.OrderedItem).copy(id = ""))
+
+        val done = blocks[8] as RichBlock.ChecklistItem
+        assertTrue(done.checked)
+        assertEquals("Done task", done.text)
+        val open = blocks[9] as RichBlock.ChecklistItem
+        assertFalse(open.checked)
+        assertEquals("Open task", open.text)
+
+        assertTrue(blocks[10] is RichBlock.Divider)
+
+        val table = blocks[11] as RichBlock.TableBlock
+        assertEquals(listOf("Name", "Age"), table.headers)
+        assertEquals(listOf(listOf("Alice", "30"), listOf("Bob", "25")), table.rows)
+    }
+
+    @Test
+    fun richDoc_markdownRoundTrip_forStructuredBlocks() {
+        val original = RichDocument(
+            blocks = listOf(
+                RichBlock.Heading(id = "h1", level = 2, text = "标题"),
+                RichBlock.Paragraph(id = "p1", text = "段落文字"),
+                RichBlock.BulletItem(id = "b1", text = "要点"),
+                RichBlock.OrderedItem(id = "o1", index = 4, text = "步骤"),
+                RichBlock.ChecklistItem(id = "c1", text = "任务", checked = true),
+                RichBlock.ChecklistItem(id = "c2", text = "另一任务", checked = false),
+                RichBlock.Divider(id = "d1"),
+                RichBlock.TableBlock(id = "t1", headers = listOf("列1", "列2"), rows = listOf(listOf("a", "b")))
+            )
+        )
+
+        val reparsed = RichDocConverter.fromMarkdown(RichDocConverter.toMarkdown("", original))
+        assertEquals(8, reparsed.blocks.size)
+        assertEquals("标题", (reparsed.blocks[0] as RichBlock.Heading).text)
+        assertEquals(2, (reparsed.blocks[0] as RichBlock.Heading).level)
+        assertEquals("段落文字", (reparsed.blocks[1] as RichBlock.Paragraph).text)
+        assertEquals("要点", (reparsed.blocks[2] as RichBlock.BulletItem).text)
+        assertEquals(4, (reparsed.blocks[3] as RichBlock.OrderedItem).index)
+        assertTrue((reparsed.blocks[4] as RichBlock.ChecklistItem).checked)
+        assertFalse((reparsed.blocks[5] as RichBlock.ChecklistItem).checked)
+        assertTrue(reparsed.blocks[6] is RichBlock.Divider)
+        val table = reparsed.blocks[7] as RichBlock.TableBlock
+        assertEquals(listOf("列1", "列2"), table.headers)
+        assertEquals(listOf(listOf("a", "b")), table.rows)
+    }
+
+    @Test
+    fun richDoc_fromMarkdown_emptyInput_returnsSingleEmptyParagraph() {
+        val document = RichDocConverter.fromMarkdown("   \n\n  ")
+        assertEquals(1, document.blocks.size)
+        assertTrue(document.blocks.first() is RichBlock.Paragraph)
+    }
+
+    @Test
+    fun richDoc_toPlainText_formatsEveryBlockKind() {
+        val document = RichDocument(
+            blocks = listOf(
+                RichBlock.Heading(id = "h", level = 1, text = "Title"),
+                RichBlock.Paragraph(id = "p", text = "Para"),
+                RichBlock.Paragraph(id = "p-blank", text = "   "),
+                RichBlock.Quote(id = "q", text = "Q"),
+                RichBlock.BulletItem(id = "b", text = "B"),
+                RichBlock.OrderedItem(id = "o", index = 3, text = "O"),
+                RichBlock.ChecklistItem(id = "c1", text = "C1", checked = true),
+                RichBlock.ChecklistItem(id = "c2", text = "C2", checked = false),
+                RichBlock.ChecklistItem(id = "c3", text = "", checked = true),
+                RichBlock.Divider(id = "d"),
+                RichBlock.ImageBlock(id = "i", assetId = "a1", localPath = "/x.png", caption = "Cap"),
+                RichBlock.ImageBlock(id = "i2", assetId = "a2", localPath = "/y.png", caption = " "),
+                RichBlock.AudioBlock(id = "au1", assetId = "a3", localPath = "/a.m4a", title = "Rec"),
+                RichBlock.AudioBlock(id = "au2", assetId = "a4", localPath = "/b.m4a", title = ""),
+                RichBlock.SketchBlock(id = "s", assetId = "a5", previewPath = "/s.png", vectorJsonPath = "/s.json"),
+                RichBlock.LinkCardBlock(id = "l1", url = "https://example.com", title = "Example"),
+                RichBlock.LinkCardBlock(id = "l2", url = "https://no-title.example", title = null),
+                RichBlock.FileAttachmentBlock(
+                    id = "f",
+                    assetId = "a6",
+                    localPath = "/report.pdf",
+                    fileName = "report.pdf",
+                    mimeType = "application/pdf",
+                    sizeBytes = 1L
+                ),
+                RichBlock.TableBlock(id = "t", headers = listOf("H1", "H2"), rows = listOf(listOf("a", "b")))
+            )
+        )
+
+        val expected = listOf(
+            "Title",
+            "Para",
+            "Q",
+            "• B",
+            "3. O",
+            "☑ C1",
+            "☐ C2",
+            "[Image] Cap",
+            "[Audio] Rec",
+            "[Audio] Voice memo",
+            "[Sketch]",
+            "Example",
+            "https://no-title.example",
+            "[File] report.pdf",
+            "H1 | H2",
+            "a | b"
+        ).joinToString("\n")
+
+        assertEquals(expected, RichDocConverter.toPlainText(document))
+    }
+
+    @Test
+    fun richDoc_extractPlainText_dispatchesByNoteType() {
+        val richDoc = RichDocument(
+            blocks = listOf(
+                RichBlock.Heading(id = "h", level = 1, text = "标题"),
+                RichBlock.BulletItem(id = "b", text = "要点")
+            )
+        )
+        val richRaw = RichDocConverter.encode(richDoc)
+        assertEquals("标题\n• 要点", RichDocConverter.extractPlainText(NoteType.MEMO_RICH, richRaw))
+
+        val markdown = "# 标题\n\n**加粗** 文本"
+        assertEquals("标题 加粗 文本", RichDocConverter.extractPlainText(NoteType.MEMO_MD, markdown))
+        assertEquals("标题 加粗 文本", RichDocConverter.extractPlainText(NoteType.AI_CHAT, markdown))
+    }
+
+    @Test
+    fun richDoc_stripMarkdownForPreview_removesSyntaxAndThinkBlocks() {
+        assertEquals("Hello World", RichDocConverter.stripMarkdownForPreview("# Hello **World**"))
+        assertEquals("Answer", RichDocConverter.stripMarkdownForPreview("<think>internal reasoning</think>\nAnswer"))
+        assertTrue(RichDocConverter.stripMarkdownForPreview("before\n```kotlin\nval x = 1\n```\nafter").contains("[Code]"))
+    }
+
+    @Test
+    fun richDoc_sha256_matchesKnownVectorAndIsStable() {
+        assertEquals(
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            RichDocConverter.sha256("abc")
+        )
+        assertEquals(RichDocConverter.sha256("奶油笔记"), RichDocConverter.sha256("奶油笔记"))
+        assertFalse(RichDocConverter.sha256("a") == RichDocConverter.sha256("b"))
+    }
+
+    @Test
+    fun richDoc_builtInTemplates_areValidSerializedDocuments() {
+        val templates = RichDocConverter.builtInTemplates()
+        assertEquals(4, templates.size)
+        for (template in templates) {
+            assertTrue(template.isBuiltIn)
+            val document = RichDocConverter.decode(template.contentRaw)
+            assertTrue(document.blocks.isNotEmpty())
+            assertEquals(template.contentRaw, RichDocConverter.encode(document))
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // MarkdownImportUtils
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    fun markdownImport_decodesPlainUtf8() {
+        val text = "中文 Markdown 内容 — emoji 🚀"
+        assertEquals(text, MarkdownImportUtils.decodeTextBytes(text.toByteArray(Charsets.UTF_8)))
+    }
+
+    @Test
+    fun markdownImport_stripsUtf8Bom() {
+        val body = "# 标题\n正文".toByteArray(Charsets.UTF_8)
+        val withBom = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) + body
+        assertEquals("# 标题\n正文", MarkdownImportUtils.decodeTextBytes(withBom))
+    }
+
+    @Test
+    fun markdownImport_decodesGb18030ChineseBytes() {
+        val text = "中文标题测试：来自旧版 Windows 的导出"
+        val gbBytes = text.toByteArray(Charset.forName("GB18030"))
+        // Sanity check: the GB18030 bytes are not valid UTF-8, forcing the fallback path.
+        assertFalse(runCatching { Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(gbBytes)) }.isSuccess)
+        assertEquals(text, MarkdownImportUtils.decodeTextBytes(gbBytes))
+    }
+
+    @Test
+    fun markdownImport_decodesUtf16BomVariants() {
+        val text = "UTF-16 内容"
+        val le = byteArrayOf(0xFF.toByte(), 0xFE.toByte()) + text.toByteArray(Charsets.UTF_16LE)
+        val be = byteArrayOf(0xFE.toByte(), 0xFF.toByte()) + text.toByteArray(Charsets.UTF_16BE)
+        assertEquals(text, MarkdownImportUtils.decodeTextBytes(le))
+        assertEquals(text, MarkdownImportUtils.decodeTextBytes(be))
+    }
+
+    @Test
+    fun markdownImport_emptyBytes_returnsEmptyString() {
+        assertEquals("", MarkdownImportUtils.decodeTextBytes(ByteArray(0)))
+    }
+
+    @Test
+    fun markdownImport_extractTitle_prefersH1ThenFileNameThenFirstLine() {
+        assertEquals("我的标题", MarkdownImportUtils.extractTitle("# 我的标题\n\n正文内容", "fallback.md"))
+        assertEquals("会议纪要：周会", MarkdownImportUtils.extractTitle("#   会议纪要：周会  \n内容", null))
+        // No H1 -> fall back to the file name without directory / extension.
+        assertEquals("meeting", MarkdownImportUtils.extractTitle("## 副标题\n正文", "folder/notes/meeting.md"))
+        assertEquals("notes", MarkdownImportUtils.extractTitle("正文", "C:\\docs\\notes.markdown"))
+        // No H1 and no file name -> first non-empty stripped line.
+        assertEquals("Sub heading", MarkdownImportUtils.extractTitle("## Sub heading\nbody", null))
+        assertEquals("Hello World", MarkdownImportUtils.extractTitle("\n\nHello World\nsecond line", null))
+        // Nothing usable at all -> placeholder.
+        assertEquals("AI Chat", MarkdownImportUtils.extractTitle("", null))
+        assertEquals("AI Chat", MarkdownImportUtils.extractTitle("   \n  ", null))
+        // H1 titles are capped at 120 characters.
+        val longTitle = "长".repeat(150)
+        assertEquals(longTitle.take(120), MarkdownImportUtils.extractTitle("# $longTitle", null))
+    }
+
+    @Test
+    fun markdownImport_detectAiModel_recognizesAllSupportedProviders() {
+        assertEquals("Gemini", MarkdownImportUtils.detectAiModel("This answer was generated by Gemini."))
+        assertEquals("Gemini", MarkdownImportUtils.detectAiModel("Exported from Google AI Studio"))
+        assertEquals("DeepSeek", MarkdownImportUtils.detectAiModel("DeepSeek-R1 answer"))
+        assertEquals("DeepSeek", MarkdownImportUtils.detectAiModel("<think>reasoning...</think>\nfinal answer"))
+        assertEquals("Claude", MarkdownImportUtils.detectAiModel("Claude 3.7 Sonnet reply"))
+        assertEquals("Claude", MarkdownImportUtils.detectAiModel("Anthropic assistant transcript"))
+        assertEquals("ChatGPT", MarkdownImportUtils.detectAiModel("ChatGPT conversation export"))
+        assertEquals("ChatGPT", MarkdownImportUtils.detectAiModel("OpenAI GPT-4o response"))
+        assertEquals("ChatGPT", MarkdownImportUtils.detectAiModel("model: gpt-5"))
+        assertEquals("Kimi", MarkdownImportUtils.detectAiModel("Kimi K2 chat log"))
+        assertEquals("Kimi", MarkdownImportUtils.detectAiModel("powered by Moonshot"))
+        assertEquals("Grok", MarkdownImportUtils.detectAiModel("Grok 4 answer"))
+        assertEquals("Grok", MarkdownImportUtils.detectAiModel("xAI assistant"))
+        assertEquals("Other", MarkdownImportUtils.detectAiModel("just a plain note"))
+    }
+
+    @Test
+    fun markdownImport_detectAiModel_usesFileNameAndIsCaseInsensitive() {
+        assertEquals("Kimi", MarkdownImportUtils.detectAiModel("hello", "kimi_chat_export.md"))
+        assertEquals("Gemini", MarkdownImportUtils.detectAiModel("GEMINI PRO OUTPUT"))
+        assertEquals("Claude", MarkdownImportUtils.detectAiModel("CLAUDE transcript", "chat.txt"))
+        // DeepSeek detection wins over Gemini when both appear in the probe window.
+        assertEquals("DeepSeek", MarkdownImportUtils.detectAiModel("Gemini vs DeepSeek comparison"))
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // SyncCrypto
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    fun syncCrypto_roundTrip_restoresPlainBytesAndWritesHeader() {
+        val plain = "奶油笔记 E2E payload — hello 世界 🔐".toByteArray(Charsets.UTF_8)
+        val passphrase = "correct-horse-battery-staple"
+
+        val encrypted = SyncCrypto.encrypt(plain, passphrase)
+        assertEquals("CRMN", String(encrypted, 0, 4, Charsets.US_ASCII))
+        assertEquals(1.toByte(), encrypted[4])
+        assertFalse(encrypted.contentEquals(plain))
+        // 4 magic + 1 version + 16 salt + 12 IV + ciphertext + 16 tag
+        assertEquals(4 + 1 + 16 + 12 + plain.size + 16, encrypted.size)
+
+        val decrypted = SyncCrypto.decrypt(encrypted, passphrase)
+        assertArrayEquals(plain, decrypted)
+    }
+
+    @Test
+    fun syncCrypto_randomSaltAndIv_makeCiphertextsUnique() {
+        val plain = "same input".toByteArray(Charsets.UTF_8)
+        val first = SyncCrypto.encrypt(plain, "passphrase")
+        val second = SyncCrypto.encrypt(plain, "passphrase")
+        assertFalse(first.contentEquals(second))
+        assertArrayEquals(plain, SyncCrypto.decrypt(first, "passphrase"))
+        assertArrayEquals(plain, SyncCrypto.decrypt(second, "passphrase"))
+    }
+
+    @Test
+    fun syncCrypto_wrongPassphrase_failsAuthentication() {
+        val encrypted = SyncCrypto.encrypt("secret message".toByteArray(Charsets.UTF_8), "right-pass")
+        assertThrows(GeneralSecurityException::class.java) {
+            SyncCrypto.decrypt(encrypted, "wrong-pass")
+        }
+        assertThrows(GeneralSecurityException::class.java) {
+            SyncCrypto.decrypt(encrypted, "right-pass-extra")
+        }
+    }
+
+    @Test
+    fun syncCrypto_tamperedCiphertextOrTag_failsAuthentication() {
+        val encrypted = SyncCrypto.encrypt("tamper proof".toByteArray(Charsets.UTF_8), "passphrase")
+
+        val tamperedLastByte = encrypted.copyOf()
+        tamperedLastByte[tamperedLastByte.lastIndex] = (tamperedLastByte.last().toInt() xor 0x01).toByte()
+        assertThrows(GeneralSecurityException::class.java) {
+            SyncCrypto.decrypt(tamperedLastByte, "passphrase")
+        }
+
+        val tamperedIv = encrypted.copyOf()
+        val ivIndex = 4 + 1 + 16 // first IV byte
+        tamperedIv[ivIndex] = (tamperedIv[ivIndex].toInt() xor 0x80).toByte()
+        assertThrows(GeneralSecurityException::class.java) {
+            SyncCrypto.decrypt(tamperedIv, "passphrase")
+        }
+
+        val tamperedSalt = encrypted.copyOf()
+        tamperedSalt[5] = (tamperedSalt[5].toInt() xor 0x01).toByte()
+        assertThrows(GeneralSecurityException::class.java) {
+            SyncCrypto.decrypt(tamperedSalt, "passphrase")
+        }
+    }
+
+    @Test
+    fun syncCrypto_invalidHeaderAndEmptyPassphrase_areRejected() {
+        val encrypted = SyncCrypto.encrypt("payload".toByteArray(Charsets.UTF_8), "passphrase")
+        val badMagic = encrypted.copyOf().also { it[0] = 'X'.code.toByte() }
+        assertThrows(IllegalArgumentException::class.java) { SyncCrypto.decrypt(badMagic, "passphrase") }
+
+        val badVersion = encrypted.copyOf().also { it[4] = 9.toByte() }
+        assertThrows(IllegalArgumentException::class.java) { SyncCrypto.decrypt(badVersion, "passphrase") }
+
+        assertThrows(IllegalArgumentException::class.java) { SyncCrypto.decrypt(byteArrayOf(1, 2, 3), "passphrase") }
+        assertThrows(IllegalArgumentException::class.java) {
+            SyncCrypto.encrypt("payload".toByteArray(Charsets.UTF_8), "")
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // ThreeWayMergeLogic
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    fun threeWayMerge_identicalOrMissingHashes_yieldNoopOrOneSidedSync() {
+        assertEquals(MergeDecision.NOOP, ThreeWayMergeLogic.decide(null, null, null))
+        assertEquals(MergeDecision.NOOP, ThreeWayMergeLogic.decide("base", null, null))
+        assertEquals(MergeDecision.NOOP, ThreeWayMergeLogic.decide("base", "hash", "hash"))
+        assertEquals(MergeDecision.NOOP, ThreeWayMergeLogic.decide(null, "hash", "hash"))
+
+        assertEquals(MergeDecision.PULL_REMOTE, ThreeWayMergeLogic.decide(null, null, "remote"))
+        assertEquals(MergeDecision.PULL_REMOTE, ThreeWayMergeLogic.decide("base", null, "remote"))
+        assertEquals(MergeDecision.PULL_REMOTE, ThreeWayMergeLogic.decide("base", "base", "remote"))
+
+        assertEquals(MergeDecision.PUSH_LOCAL, ThreeWayMergeLogic.decide(null, "local", null))
+        assertEquals(MergeDecision.PUSH_LOCAL, ThreeWayMergeLogic.decide("base", "local", null))
+        assertEquals(MergeDecision.PUSH_LOCAL, ThreeWayMergeLogic.decide("base", "local", "base"))
+    }
+
+    @Test
+    fun threeWayMerge_bothSidesChanged_detectsConflicts() {
+        // Both exist and differ, base matches neither -> keep both copies.
+        assertEquals(MergeDecision.CONFLICT_KEEP_BOTH, ThreeWayMergeLogic.decide("base", "local", "remote"))
+        assertEquals(MergeDecision.CONFLICT_KEEP_BOTH, ThreeWayMergeLogic.decide(null, "local", "remote"))
+        assertEquals(MergeDecision.CONFLICT_KEEP_BOTH, ThreeWayMergeLogic.decide("base-1", "local", "remote-v2"))
+    }
+
+    @Test
+    fun threeWayMerge_localDeletedRemotePresent_alwaysPullsRemote() {
+        // Local deleted (null) + remote present -> restore remote, regardless of base.
+        assertEquals(MergeDecision.PULL_REMOTE, ThreeWayMergeLogic.decide("base", null, "base"))
+        assertEquals(MergeDecision.PULL_REMOTE, ThreeWayMergeLogic.decide("base", null, "remote-new"))
+        assertEquals(MergeDecision.PULL_REMOTE, ThreeWayMergeLogic.decide(null, null, "remote"))
+    }
+
+    @Test
+    fun threeWayMerge_remoteDeletedLocalPresent_alwaysPushesLocal() {
+        // Remote deleted (null) + local present -> push local, regardless of base.
+        assertEquals(MergeDecision.PUSH_LOCAL, ThreeWayMergeLogic.decide("base", "base", null))
+        assertEquals(MergeDecision.PUSH_LOCAL, ThreeWayMergeLogic.decide("base", "local-new", null))
+        assertEquals(MergeDecision.PUSH_LOCAL, ThreeWayMergeLogic.decide(null, "local", null))
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // WebDavClient with MockWebServer
+    // ---------------------------------------------------------------------------------------------
+
+    private lateinit var server: MockWebServer
+    private lateinit var webDavClient: WebDavClient
+    private lateinit var webDavConfig: WebDavConfig
+
+    @Before
+    fun setUpWebDav() {
+        server = MockWebServer()
+        server.start()
+        webDavClient = WebDavClient()
+        webDavConfig = WebDavConfig(
+            baseUrl = server.url("/").toString().trimEnd('/'),
+            username = "alice",
+            password = "secret",
+            remoteDir = "/Creamini"
+        )
+    }
+
+    @After
+    fun tearDownWebDav() {
+        server.shutdown()
+    }
+
+    @Test
+    fun webDav_ensureDirectory_sendsMkcolForRootAndEachSegment() = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(201))
+        server.enqueue(MockResponse().setResponseCode(201))
+        server.enqueue(MockResponse().setResponseCode(201))
+
+        webDavClient.ensureDirectory(webDavConfig, "notes/sub")
+
+        val expectedAuth = Credentials.basic("alice", "secret", Charsets.UTF_8)
+        val rootRequest = server.takeRequest()
+        assertEquals("MKCOL", rootRequest.method)
+        assertEquals("/Creamini/", rootRequest.path)
+        assertEquals(expectedAuth, rootRequest.getHeader("Authorization"))
+
+        val notesRequest = server.takeRequest()
+        assertEquals("MKCOL", notesRequest.method)
+        assertEquals("/Creamini/notes/", notesRequest.path)
+
+        val subRequest = server.takeRequest()
+        assertEquals("MKCOL", subRequest.method)
+        assertEquals("/Creamini/notes/sub/", subRequest.path)
+        assertEquals(3, server.requestCount)
+    }
+
+    @Test
+    fun webDav_ensureDirectory_treats405AsAlreadyExists() = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(405))
+        server.enqueue(MockResponse().setResponseCode(301))
+
+        webDavClient.ensureDirectory(webDavConfig, "notes")
+
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test
+    fun webDav_putBytes_sendsPutWithBodyContentTypeAndAuthorization() = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(201))
+        val payload = "hello 世界".toByteArray(Charsets.UTF_8)
+
+        webDavClient.putBytes(webDavConfig, "notes/a.md", payload, "text/markdown; charset=utf-8")
+
+        val request = server.takeRequest()
+        assertEquals("PUT", request.method)
+        assertEquals("/Creamini/notes/a.md", request.path)
+        assertEquals("hello 世界", request.body.readString(Charsets.UTF_8))
+        assertTrue(request.getHeader("Content-Type")!!.startsWith("text/markdown"))
+        assertEquals(Credentials.basic("alice", "secret", Charsets.UTF_8), request.getHeader("Authorization"))
+    }
+
+    @Test
+    fun webDav_getBytes_returnsBodyOn200AndNullOn404() = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(200).setBody("远端内容 body"))
+
+        val bytes = webDavClient.getBytes(webDavConfig, "notes/a.md")
+        assertNotNull(bytes)
+        assertArrayEquals("远端内容 body".toByteArray(Charsets.UTF_8), bytes)
+
+        val request = server.takeRequest()
+        assertEquals("GET", request.method)
+        assertEquals("/Creamini/notes/a.md", request.path)
+        assertEquals(Credentials.basic("alice", "secret", Charsets.UTF_8), request.getHeader("Authorization"))
+
+        server.enqueue(MockResponse().setResponseCode(404))
+        assertNull(webDavClient.getBytes(webDavConfig, "notes/missing.md"))
+    }
+
+    @Test
+    fun webDav_retriesWithExponentialBackoffAfterHttp429() = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(429).setBody("Too Many Requests"))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("recovered"))
+
+        val startedAtNanos = System.nanoTime()
+        val result = webDavClient.getBytes(webDavConfig, "notes/a.md")
+        val elapsedMillis = (System.nanoTime() - startedAtNanos) / 1_000_000L
+
+        assertNotNull(result)
+        assertEquals("recovered", result!!.toString(Charsets.UTF_8))
+        assertEquals(2, server.requestCount)
+        assertEquals("GET", server.takeRequest().method)
+        assertEquals("GET", server.takeRequest().method)
+        // First backoff delay is 800 ms; allow a generous lower bound to avoid flakiness.
+        assertTrue("expected backoff before retry but took ${elapsedMillis}ms", elapsedMillis >= 500L)
+    }
+
+    @Test
+    fun webDav_givesUpAfterRepeated429Responses() {
+        repeat(6) { server.enqueue(MockResponse().setResponseCode(429)) }
+        assertThrows(Exception::class.java) {
+            runBlocking { webDavClient.getBytes(webDavConfig, "notes/a.md") }
+        }
+        // 1 initial attempt + 4 retries (attempt < 4) = 5 requests.
+        assertEquals(5, server.requestCount)
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // v0.1.1: v0.1.0 -> v0.1.1 lossless preferences upgrade compatibility
+    // ---------------------------------------------------------------------------------------------
+
+    /** Exact production JSON configuration (mirrors DataModule.provideJson()). */
+    private val prefsJson = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        isLenient = true
+        coerceInputValues = true
+    }
+
+    /**
+     * Realistic persisted AppPreferences payload written by v0.1.0: it contains every v0.1.0 field
+     * (with non-default values) and none of the keys introduced in v0.1.1.
+     */
+    private val legacyV010PreferencesJson = """
+        {
+          "themeMode": "DARK",
+          "dayThemePreference": "LIGHT",
+          "fontPreset": "BUNDLED_LITERARY",
+          "selectedCustomFontId": "font-42",
+          "customFonts": [
+            {
+              "id": "font-42",
+              "displayName": "My Literary Serif",
+              "filePath": "/data/user/0/com.creamini.app/files/fonts/my_serif.ttf"
+            }
+          ],
+          "bodyFontSizeSp": 18.5,
+          "lineHeightMultiplier": 1.75,
+          "launchTab": "CALENDAR",
+          "lastUsedTab": "TODO",
+          "noteLayoutMode": "SINGLE_LIST",
+          "noteSortOrder": "TITLE_ASC",
+          "openMemoInReadMode": false,
+          "autoSinkCheckedMemoTodos": true,
+          "compressInsertedImages": true,
+          "fetchLinkPreviewsOnline": false,
+          "weekStartsOnMonday": false,
+          "use24HourClock": false,
+          "calendarShowNotesOverlay": true,
+          "appLockEnabled": true,
+          "biometricEnabled": false,
+          "lockTimeout": "FIVE_MINUTES",
+          "language": "EN",
+          "webDavEnabled": true,
+          "webDavUrl": "https://dav.jianguoyun.com/dav/",
+          "webDavUsername": "creamini@example.com",
+          "webDavRemoteDir": "/Notes/Creamini",
+          "webDavSyncMode": "E2E_ENCRYPTED",
+          "webDavWifiOnly": false,
+          "webDavIntervalMinutes": 180,
+          "lastSyncTimestamp": 1767225600000,
+          "autoBackupEnabled": true,
+          "autoBackupTreeUri": "content://com.android.externalstorage.documents/tree/primary%3ACreaminiBackup",
+          "autoBackupKeepCount": 12,
+          "customHolidayJson": "{\"2028-01-01\":{\"badge\":\"HOLIDAY\",\"name\":\"元旦\"}}"
+        }
+    """.trimIndent()
+
+    @Test
+    fun legacyV010PreferencesJson_decodesLosslesslyWithExactV011Defaults() {
+        val v011Keys = listOf(
+            "highlightColorKey",
+            "applyHighlightAsAppAccent",
+            "markdownSettings",
+            "calendarShowTimedTodosOnTimeline",
+            "customAiModels",
+            "blurInRecents",
+            "hasCompletedOnboarding",
+            "batteryOptimizationManuallyConfirmed",
+            "lastSeenVersionCode",
+            "easterEggTapCount",
+            "prefsSchemaVersion"
+        )
+        for (key in v011Keys) {
+            assertFalse(
+                "legacy v0.1.0 fixture must not contain v0.1.1 key $key",
+                legacyV010PreferencesJson.contains("\"$key\"")
+            )
+        }
+
+        val prefs = prefsJson.decodeFromString<AppPreferences>(legacyV010PreferencesJson)
+
+        // --- Every persisted v0.1.0 field survives unchanged ---
+        assertEquals(ThemeMode.DARK, prefs.themeMode)
+        assertEquals(DayThemePreference.LIGHT, prefs.dayThemePreference)
+        assertEquals(FontPreset.BUNDLED_LITERARY, prefs.fontPreset)
+        assertEquals("font-42", prefs.selectedCustomFontId)
+        assertEquals(
+            listOf(
+                CustomFontInfo(
+                    id = "font-42",
+                    displayName = "My Literary Serif",
+                    filePath = "/data/user/0/com.creamini.app/files/fonts/my_serif.ttf"
+                )
+            ),
+            prefs.customFonts
+        )
+        assertEquals(18.5f, prefs.bodyFontSizeSp)
+        assertEquals(1.75f, prefs.lineHeightMultiplier)
+        assertEquals(LaunchTab.CALENDAR, prefs.launchTab)
+        assertEquals(LaunchTab.TODO, prefs.lastUsedTab)
+        assertEquals(NoteLayoutMode.SINGLE_LIST, prefs.noteLayoutMode)
+        assertEquals(NoteSortOrder.TITLE_ASC, prefs.noteSortOrder)
+        assertFalse(prefs.openMemoInReadMode)
+        assertTrue(prefs.autoSinkCheckedMemoTodos)
+        // v0.1.0 persisted compressInsertedImages=true: decoding must not rewrite the stored value.
+        assertTrue(prefs.compressInsertedImages)
+        assertFalse(prefs.fetchLinkPreviewsOnline)
+        assertFalse(prefs.weekStartsOnMonday)
+        assertFalse(prefs.use24HourClock)
+        assertTrue(prefs.calendarShowNotesOverlay)
+        assertTrue(prefs.appLockEnabled)
+        assertFalse(prefs.biometricEnabled)
+        assertEquals(LockTimeoutOption.FIVE_MINUTES, prefs.lockTimeout)
+        assertEquals(AppLanguage.EN, prefs.language)
+        assertTrue(prefs.webDavEnabled)
+        assertEquals("https://dav.jianguoyun.com/dav/", prefs.webDavUrl)
+        assertEquals("creamini@example.com", prefs.webDavUsername)
+        assertEquals("/Notes/Creamini", prefs.webDavRemoteDir)
+        assertEquals(SyncMode.E2E_ENCRYPTED, prefs.webDavSyncMode)
+        assertFalse(prefs.webDavWifiOnly)
+        assertEquals(180L, prefs.webDavIntervalMinutes)
+        assertEquals(1767225600000L, prefs.lastSyncTimestamp)
+        assertTrue(prefs.autoBackupEnabled)
+        assertEquals(
+            "content://com.android.externalstorage.documents/tree/primary%3ACreaminiBackup",
+            prefs.autoBackupTreeUri
+        )
+        assertEquals(12, prefs.autoBackupKeepCount)
+        assertEquals(
+            "{\"2028-01-01\":{\"badge\":\"HOLIDAY\",\"name\":\"元旦\"}}",
+            prefs.customHolidayJson
+        )
+
+        // --- Every new v0.1.1 field receives its exact default ---
+        assertEquals(HighlightColorKey.YELLOW, prefs.highlightColorKey)
+        assertFalse(prefs.applyHighlightAsAppAccent)
+        assertEquals(MarkdownRenderSettings(), prefs.markdownSettings)
+        assertTrue(prefs.markdownSettings.highlightQuotedText)
+        assertFalse(prefs.markdownSettings.codeWrapLines)
+        assertFalse(prefs.markdownSettings.showCodeLineNumbers)
+        assertTrue(prefs.markdownSettings.enableLatex)
+        assertTrue(prefs.markdownSettings.enableMermaid)
+        assertTrue(prefs.markdownSettings.defaultFoldThinking)
+        assertTrue(prefs.calendarShowTimedTodosOnTimeline)
+        assertEquals(emptyList<String>(), prefs.customAiModels)
+        assertFalse(prefs.blurInRecents)
+        assertFalse(prefs.hasCompletedOnboarding)
+        assertFalse(prefs.batteryOptimizationManuallyConfirmed)
+        assertEquals(0, prefs.lastSeenVersionCode)
+        assertEquals(0, prefs.easterEggTapCount)
+        assertEquals(2, prefs.prefsSchemaVersion)
+    }
+
+    @Test
+    fun legacyV010PreferencesJson_decodesIdenticallyWithProductionJsonConfig() {
+        val productionJson = DataModule.provideJson()
+        val viaProduction = productionJson.decodeFromString<AppPreferences>(legacyV010PreferencesJson)
+        val viaTestConfig = prefsJson.decodeFromString<AppPreferences>(legacyV010PreferencesJson)
+        assertEquals(viaTestConfig, viaProduction)
+        assertEquals(ThemeMode.DARK, viaProduction.themeMode)
+        assertEquals(AppLanguage.EN, viaProduction.language)
+        assertTrue(viaProduction.compressInsertedImages)
+        assertEquals(HighlightColorKey.YELLOW, viaProduction.highlightColorKey)
+        assertEquals(2, viaProduction.prefsSchemaVersion)
+    }
+
+    @Test
+    fun sparseV010PreferencesJson_fillsAllMissingFieldsWithV011Defaults() {
+        val sparse = """{"themeMode":"DARK","language":"EN","webDavUrl":"https://custom.example/dav","compressInsertedImages":true}"""
+        val decoded = prefsJson.decodeFromString<AppPreferences>(sparse)
+        val expected = AppPreferences().copy(
+            themeMode = ThemeMode.DARK,
+            language = AppLanguage.EN,
+            webDavUrl = "https://custom.example/dav",
+            compressInsertedImages = true
+        )
+        // Data-class equality proves every field absent from the payload took its v0.1.1 default.
+        assertEquals(expected, decoded)
+        assertEquals(HighlightColorKey.YELLOW, decoded.highlightColorKey)
+        assertEquals(MarkdownRenderSettings(), decoded.markdownSettings)
+        assertEquals(emptyList<String>(), decoded.customAiModels)
+        assertEquals(2, decoded.prefsSchemaVersion)
+    }
+
+    @Test
+    fun appPreferences_newInstallDefaults_reflectV011Changes() {
+        val defaults = AppPreferences()
+
+        // #2: v0.1.1 flipped the default image compression preference to false.
+        assertFalse(defaults.compressInsertedImages)
+
+        val markdown = defaults.markdownSettings
+        assertEquals(
+            MarkdownRenderSettings(
+                highlightQuotedText = true,
+                codeWrapLines = false,
+                showCodeLineNumbers = false,
+                enableLatex = true,
+                enableMermaid = true,
+                defaultFoldThinking = true
+            ),
+            markdown
+        )
+        assertTrue(markdown.highlightQuotedText)
+        assertFalse(markdown.codeWrapLines)
+        assertFalse(markdown.showCodeLineNumbers)
+        assertTrue(markdown.enableLatex)
+        assertTrue(markdown.enableMermaid)
+        assertTrue(markdown.defaultFoldThinking)
+
+        assertEquals(HighlightColorKey.YELLOW, defaults.highlightColorKey)
+        assertFalse(defaults.applyHighlightAsAppAccent)
+        assertTrue(defaults.calendarShowTimedTodosOnTimeline)
+        assertTrue(defaults.customAiModels.isEmpty())
+        assertFalse(defaults.blurInRecents)
+        assertFalse(defaults.hasCompletedOnboarding)
+        assertFalse(defaults.batteryOptimizationManuallyConfirmed)
+        assertEquals(0, defaults.lastSeenVersionCode)
+        assertEquals(0, defaults.easterEggTapCount)
+        assertEquals(2, defaults.prefsSchemaVersion)
+    }
+
+    @Test
+    fun markdownRenderSettings_jsonRoundTripAndPartialPayloadDecode() {
+        val custom = MarkdownRenderSettings(
+            highlightQuotedText = false,
+            codeWrapLines = true,
+            showCodeLineNumbers = true,
+            enableLatex = false,
+            enableMermaid = false,
+            defaultFoldThinking = false
+        )
+        val encoded = prefsJson.encodeToString(custom)
+        assertEquals(custom, prefsJson.decodeFromString<MarkdownRenderSettings>(encoded))
+        assertTrue(encoded.contains("\"highlightQuotedText\":false"))
+        assertTrue(encoded.contains("\"codeWrapLines\":true"))
+        assertTrue(encoded.contains("\"showCodeLineNumbers\":true"))
+        assertTrue(encoded.contains("\"enableLatex\":false"))
+        assertTrue(encoded.contains("\"enableMermaid\":false"))
+        assertTrue(encoded.contains("\"defaultFoldThinking\":false"))
+
+        // Missing keys fall back to per-field defaults; unknown keys are ignored.
+        val partial = prefsJson.decodeFromString<MarkdownRenderSettings>(
+            """{"codeWrapLines": true, "someFutureOption": 42}"""
+        )
+        assertEquals(MarkdownRenderSettings(codeWrapLines = true), partial)
+        assertTrue(partial.highlightQuotedText)
+        assertFalse(partial.showCodeLineNumbers)
+        assertTrue(partial.enableLatex)
+        assertTrue(partial.enableMermaid)
+        assertTrue(partial.defaultFoldThinking)
+    }
+
+    @Test
+    fun customAiModels_andMarkdownSettings_roundTripThroughAppPreferencesJson() {
+        val models = listOf("Gemini", "DeepSeek", "Claude", "Kimi", "我的本地模型")
+        assertEquals(models, prefsJson.decodeFromString<List<String>>(prefsJson.encodeToString(models)))
+
+        val settings = MarkdownRenderSettings(
+            highlightQuotedText = false,
+            codeWrapLines = true,
+            showCodeLineNumbers = true,
+            enableLatex = false,
+            enableMermaid = true,
+            defaultFoldThinking = false
+        )
+        val prefs = AppPreferences(
+            highlightColorKey = HighlightColorKey.PURPLE,
+            applyHighlightAsAppAccent = true,
+            markdownSettings = settings,
+            customAiModels = models
+        )
+        val encoded = prefsJson.encodeToString(prefs)
+        val decoded = prefsJson.decodeFromString<AppPreferences>(encoded)
+
+        assertEquals(prefs, decoded)
+        assertEquals(HighlightColorKey.PURPLE, decoded.highlightColorKey)
+        assertTrue(decoded.applyHighlightAsAppAccent)
+        assertEquals(settings, decoded.markdownSettings)
+        assertEquals(models, decoded.customAiModels)
+        // encodeDefaults=true keeps untouched fields (and the schema version) in the payload.
+        assertTrue(encoded.contains("\"themeMode\":\"CREAM\""))
+        assertTrue(encoded.contains("\"prefsSchemaVersion\":2"))
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // v0.1.1: reminder health diagnostics (Honor/Huawei ROM + battery whitelist)
+    // ---------------------------------------------------------------------------------------------
+
+    private fun reminderStatus(
+        manufacturer: String,
+        ignoringBatteryOptimizations: Boolean = false,
+        batteryManuallyConfirmed: Boolean = false
+    ): ReminderHealthStatus = ReminderHealthStatus(
+        notificationsGranted = true,
+        exactAlarmGranted = true,
+        ignoringBatteryOptimizations = ignoringBatteryOptimizations,
+        deviceManufacturer = manufacturer,
+        batteryManuallyConfirmed = batteryManuallyConfirmed
+    )
+
+    @Test
+    fun reminderHealthStatus_detectsHonorAndHuaweiRoms() {
+        assertTrue(reminderStatus("HONOR").isHonorOrHuaweiRom)
+        assertTrue(reminderStatus("HUAWEI").isHonorOrHuaweiRom)
+        assertTrue(reminderStatus("HONOR / hihonor").isHonorOrHuaweiRom)
+        assertFalse(reminderStatus("Google").isHonorOrHuaweiRom)
+        assertFalse(reminderStatus("Samsung").isHonorOrHuaweiRom)
+
+        // Matching is case-insensitive and works for combined manufacturer / brand strings.
+        assertTrue(reminderStatus("honor").isHonorOrHuaweiRom)
+        assertTrue(reminderStatus("huawei").isHonorOrHuaweiRom)
+        assertTrue(reminderStatus("hihonor").isHonorOrHuaweiRom)
+        assertTrue(reminderStatus("Huawei / HONOR").isHonorOrHuaweiRom)
+        assertTrue(reminderStatus("HONOR / HUAWEI").isHonorOrHuaweiRom)
+        assertFalse(reminderStatus("Xiaomi").isHonorOrHuaweiRom)
+        assertFalse(reminderStatus("OnePlus").isHonorOrHuaweiRom)
+        assertFalse(reminderStatus("Android").isHonorOrHuaweiRom)
+        assertFalse(reminderStatus("").isHonorOrHuaweiRom)
+    }
+
+    @Test
+    fun reminderHealthStatus_isBatteryEffectivelyAllowed_combinesDozeWhitelistAndManualConfirmation() {
+        val neither = reminderStatus("HONOR", ignoringBatteryOptimizations = false, batteryManuallyConfirmed = false)
+        assertFalse(neither.isBatteryEffectivelyAllowed)
+
+        val dozeOnly = reminderStatus("HONOR", ignoringBatteryOptimizations = true, batteryManuallyConfirmed = false)
+        assertTrue(dozeOnly.isBatteryEffectivelyAllowed)
+
+        val manualOnly = reminderStatus("HONOR", ignoringBatteryOptimizations = false, batteryManuallyConfirmed = true)
+        assertTrue(manualOnly.isBatteryEffectivelyAllowed)
+
+        val both = reminderStatus("HONOR", ignoringBatteryOptimizations = true, batteryManuallyConfirmed = true)
+        assertTrue(both.isBatteryEffectivelyAllowed)
+
+        // batteryManuallyConfirmed defaults to false when omitted.
+        val defaultConfirmed = ReminderHealthStatus(
+            notificationsGranted = true,
+            exactAlarmGranted = true,
+            ignoringBatteryOptimizations = false,
+            deviceManufacturer = "HUAWEI"
+        )
+        assertFalse(defaultConfirmed.batteryManuallyConfirmed)
+        assertFalse(defaultConfirmed.isBatteryEffectivelyAllowed)
+    }
+}

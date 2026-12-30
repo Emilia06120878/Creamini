@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Creamini</string>
+    <string name="tab_memo">备忘录</string>
+    <string name="tab_todo">待办</string>
+    <string name="tab_ai_chat">AI 记录</string>
+    <string name="tab_calendar">日历</string>
+    <string name="shortcut_new_memo">新建备忘录</string>
+    <string name="shortcut_new_todo">新建待办</string>
+    <string name="shortcut_new_event">新建日程</string>
+    <string name="shortcut_import_md">导入 AI 记录</string>
+    <string name="widget_today_todos">Creamini · 今日待办</string>
+    <string name="widget_pinned_note">Creamini · 置顶便签</string>
+    <string name="widget_calendar">Creamini · 日历与日程</string>
+    <string name="widget_quick_capture">Creamini · 快速记录栏</string>
+</resources>
