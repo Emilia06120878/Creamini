@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -336,6 +337,21 @@ class AiChatViewModel @Inject constructor(
         viewModelScope.launch { noteRepo.updateReadProgress(noteId, progress, anchor) }
     }
 
+    fun updateCodeFontScale(scale: Float) {
+        val clamped = ((scale.coerceIn(0.65f, 1.85f)) * 20f).toInt() / 20f
+        viewModelScope.launch {
+            prefsRepo.update { prefs ->
+                if (kotlin.math.abs(prefs.markdownSettings.codeFontScale - clamped) < 0.005f) {
+                    prefs
+                } else {
+                    prefs.copy(
+                        markdownSettings = prefs.markdownSettings.copy(codeFontScale = clamped)
+                    )
+                }
+            }
+        }
+    }
+
     fun addAnnotation(
         noteId: String,
         quoteText: String,
@@ -414,6 +430,34 @@ class AiChatViewModel @Inject constructor(
                 zh = "已一键转为待办任务",
                 en = "Converted to todo item"
             )
+        }
+    }
+
+    fun reorderChats(reorderedVisibleIds: List<String>) {
+        if (reorderedVisibleIds.size < 2) return
+        viewModelScope.launch {
+            val allChats = noteRepo.observeAiChats().first()
+            val visibleSet = reorderedVisibleIds.toSet()
+            val replacementIter = reorderedVisibleIds.iterator()
+            val finalFullIds = allChats.map { chat ->
+                if (chat.id in visibleSet && replacementIter.hasNext()) {
+                    replacementIter.next()
+                } else {
+                    chat.id
+                }
+            }
+            val existingFinal = finalFullIds.toSet()
+            val remaining = reorderedVisibleIds.filterNot { it in existingFinal }
+            noteRepo.setSortOrders(finalFullIds + remaining)
+        }
+    }
+
+    fun moveChatToTop(noteId: String) {
+        viewModelScope.launch {
+            val allChats = noteRepo.observeAiChats().first()
+            val target = allChats.firstOrNull { it.id == noteId } ?: return@launch
+            val reordered = listOf(target.id) + allChats.filterNot { it.id == noteId }.map { it.id }
+            noteRepo.setSortOrders(reordered)
         }
     }
 

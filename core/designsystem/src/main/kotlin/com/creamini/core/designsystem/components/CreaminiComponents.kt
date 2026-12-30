@@ -1,5 +1,8 @@
 package com.creamini.core.designsystem.components
 
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -7,6 +10,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -42,11 +47,18 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.contentDescription
@@ -54,6 +66,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.creamini.core.designsystem.theme.CreaminiThemeTokens
 import com.creamini.core.model.CardColorKey
@@ -61,8 +74,8 @@ import com.creamini.core.model.HighlightColorKey
 import com.creamini.core.model.ThemeMode
 
 /**
- * 16dp rounded card with a hairline 1dp border, adaptive container tint and an optional
- * 4dp left accent strip for [colorKey]. Supports click and long-click.
+ * 16dp rounded card with a softer 0.75dp hairline border, subtle elevation, optional
+ * 4dp left accent strip for [colorKey], and tactile press spring micro-interaction.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -74,16 +87,30 @@ fun CreaminiCard(
     showAccentStrip: Boolean = colorKey != CardColorKey.DEFAULT,
     containerColor: Color? = null,
     borderColor: Color = MaterialTheme.colorScheme.outlineVariant,
+    shadowElevation: Dp = 0.dp,
     contentPadding: PaddingValues = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
     content: @Composable ColumnScope.() -> Unit
 ) {
     val shape = RoundedCornerShape(16.dp)
-    val marker = CreaminiThemeTokens.colors.cardColors(colorKey)
+    val ext = CreaminiThemeTokens.colors
+    val marker = ext.cardColors(colorKey)
     val backgroundColor = containerColor ?: marker.tint
     val clickable = onClick != null || onLongClick != null
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = if (clickable && isPressed) 0.985f else 1f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessHigh
+        ),
+        label = "creaminiCardPressScale"
+    )
 
     val interactionModifier = if (clickable) {
         Modifier.combinedClickable(
+            interactionSource = interactionSource,
+            indication = null,
             onClick = { onClick?.invoke() },
             onLongClick = onLongClick
         )
@@ -91,38 +118,153 @@ fun CreaminiCard(
         Modifier
     }
 
-    Box(
-        modifier = modifier
-            .background(backgroundColor, shape)
-            .border(BorderStroke(1.dp, borderColor), shape)
-            .clip(shape)
-            .then(interactionModifier)
+    val safeElevation = if (ext.isDark || backgroundColor.alpha < 0.99f) 0.dp else shadowElevation
+
+    Surface(
+        modifier = modifier.graphicsLayer {
+            scaleX = pressScale
+            scaleY = pressScale
+        },
+        shape = shape,
+        color = backgroundColor,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        tonalElevation = 0.dp,
+        shadowElevation = safeElevation,
+        border = BorderStroke(0.85.dp, borderColor.copy(alpha = 0.85f))
     ) {
-        if (showAccentStrip) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(IntrinsicSize.Min)
-            ) {
-                Box(
+        Box(
+            modifier = Modifier
+                .clip(shape)
+                .then(interactionModifier)
+        ) {
+            if (showAccentStrip) {
+                Row(
                     modifier = Modifier
-                        .width(4.dp)
-                        .fillMaxHeight()
-                        .background(marker.strip)
-                )
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Min)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(4.dp)
+                            .fillMaxHeight()
+                            .background(marker.strip)
+                    )
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(contentPadding),
+                        content = content
+                    )
+                }
+            } else {
                 Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(contentPadding),
+                    modifier = Modifier.padding(contentPadding),
                     content = content
                 )
             }
-        } else {
-            Column(
-                modifier = Modifier.padding(contentPadding),
-                content = content
-            )
         }
+    }
+}
+
+/**
+ * Authentic Creamini launcher icon drawn in Compose Canvas: vanilla cream squircle with a soft
+ * rim, folded-corner note sheet with caramel outline, warm lines, and a 4-point caramel sparkle.
+ */
+@Composable
+fun CreaminiAppIcon(
+    modifier: Modifier = Modifier,
+    size: Dp = 56.dp
+) {
+    Canvas(modifier = modifier.size(size)) {
+        val px = this.size.minDimension
+        val u = px / 108f
+        val cornerPx = CornerRadius(25f * u, 25f * u)
+
+        // Rounded squircle canvas & soft rim
+        drawRoundRect(
+            color = Color(0xFFFAF6F0),
+            size = Size(px, px),
+            cornerRadius = cornerPx
+        )
+        drawRoundRect(
+            color = Color(0xFFEAE1D5),
+            topLeft = Offset(u, u),
+            size = Size(px - 2f * u, px - 2f * u),
+            cornerRadius = CornerRadius(24f * u, 24f * u),
+            style = Stroke(width = 2f * u)
+        )
+
+        // Folded-corner note sheet
+        val sheet = Path().apply {
+            moveTo(31f * u, 26f * u)
+            lineTo(65f * u, 26f * u)
+            lineTo(77f * u, 38f * u)
+            lineTo(77f * u, 82f * u)
+            cubicTo(77f * u, 85.3f * u, 74.3f * u, 88f * u, 71f * u, 88f * u)
+            lineTo(31f * u, 88f * u)
+            cubicTo(27.7f * u, 88f * u, 25f * u, 85.3f * u, 25f * u, 82f * u)
+            lineTo(25f * u, 32f * u)
+            cubicTo(25f * u, 28.7f * u, 27.7f * u, 26f * u, 31f * u, 26f * u)
+            close()
+        }
+        drawPath(path = sheet, color = Color(0xFFFFFEFA))
+        drawPath(
+            path = sheet,
+            color = Color(0xFFBF7E45),
+            style = Stroke(width = 3f * u)
+        )
+
+        // Folded corner
+        val fold = Path().apply {
+            moveTo(65f * u, 26f * u)
+            lineTo(65f * u, 38f * u)
+            lineTo(77f * u, 38f * u)
+            close()
+        }
+        drawPath(path = fold, color = Color(0xFFF4E2CC))
+        drawPath(
+            path = fold,
+            color = Color(0xFFBF7E45),
+            style = Stroke(width = 2.5f * u)
+        )
+
+        // Three subtle warm ruled lines
+        val lineColor = Color(0xFFD6C5AE)
+        drawLine(
+            color = lineColor,
+            start = Offset(37f * u, 48f * u),
+            end = Offset(65f * u, 48f * u),
+            strokeWidth = 2.8f * u,
+            cap = androidx.compose.ui.graphics.StrokeCap.Round
+        )
+        drawLine(
+            color = lineColor,
+            start = Offset(37f * u, 59f * u),
+            end = Offset(69f * u, 59f * u),
+            strokeWidth = 2.8f * u,
+            cap = androidx.compose.ui.graphics.StrokeCap.Round
+        )
+        drawLine(
+            color = lineColor,
+            start = Offset(37f * u, 70f * u),
+            end = Offset(55f * u, 70f * u),
+            strokeWidth = 2.8f * u,
+            cap = androidx.compose.ui.graphics.StrokeCap.Round
+        )
+
+        // Signature 4-point caramel sparkle star
+        val star = Path().apply {
+            moveTo(67f * u, 64f * u)
+            lineTo(69.5f * u, 69.5f * u)
+            lineTo(75f * u, 72f * u)
+            lineTo(69.5f * u, 74.5f * u)
+            lineTo(67f * u, 80f * u)
+            lineTo(64.5f * u, 74.5f * u)
+            lineTo(59f * u, 72f * u)
+            lineTo(64.5f * u, 69.5f * u)
+            close()
+        }
+        drawPath(path = star, color = Color(0xFFBF7E45))
     }
 }
 
@@ -140,9 +282,9 @@ fun ThemeQuickSwitchMenu(
 ) {
     val s = CreaminiThemeTokens.strings
     val items = listOf(
-        Triple(ThemeMode.CREAM, s.themeName(ThemeMode.CREAM), Color(0xFFFDF6DF) to Color(0xFFB8791E)),
+        Triple(ThemeMode.CREAM, s.themeName(ThemeMode.CREAM), Color(0xFFFAF6F0) to Color(0xFFBF7E45)),
         Triple(ThemeMode.LIGHT, s.themeName(ThemeMode.LIGHT), Color(0xFFF7F8FA) to Color(0xFF4A6FA5)),
-        Triple(ThemeMode.DARK, s.themeName(ThemeMode.DARK), Color(0xFF121214) to Color(0xFFD9A75A))
+        Triple(ThemeMode.DARK, s.themeName(ThemeMode.DARK), Color(0xFF131316) to Color(0xFFDFB16B))
     )
 
     DropdownMenu(
@@ -267,8 +409,8 @@ private fun ThemeSwatch(bg: Color, accent: Color) {
 
 @Composable
 private fun FollowSystemSwatch() {
-    val lightColor = Color(0xFFFDF6DF)
-    val darkColor = Color(0xFF121214)
+    val lightColor = Color(0xFFFAF6F0)
+    val darkColor = Color(0xFF131316)
     val outlineColor = MaterialTheme.colorScheme.outlineVariant
     Canvas(
         modifier = Modifier

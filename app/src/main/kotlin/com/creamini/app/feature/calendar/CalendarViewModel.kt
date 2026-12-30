@@ -51,6 +51,9 @@ data class CalendarUiState(
     val customHolidayJson: String? = null,
     val monthEventMarkers: Map<LocalDate, List<CalendarEvent>> = emptyMap(),
     val monthTodoMarkers: Map<LocalDate, List<TodoItem>> = emptyMap(),
+    val eventsByDate: Map<LocalDate, List<EventOccurrence>> = emptyMap(),
+    val precomputedStartDate: LocalDate = LocalDate.now().minusMonths(1).withDayOfMonth(1),
+    val precomputedEndDate: LocalDate = LocalDate.now().plusMonths(1).withDayOfMonth(1),
     val selectedDayEvents: List<EventOccurrence> = emptyList(),
     val selectedDayTodos: List<TodoItem> = emptyList(),
     val selectedDayNotes: List<Note> = emptyList(),
@@ -81,11 +84,17 @@ class CalendarViewModel @Inject constructor(
         }
     ) { events, todos, allNotes, prefs, nav ->
         val zone = ZoneId.systemDefault()
-        val monthStart = nav.visibleMonth.atDay(1).minusDays(7).atStartOfDay(zone).toInstant().toEpochMilli()
-        val monthEnd = nav.visibleMonth.atEndOfMonth().plusDays(7).atStartOfDay(zone).toInstant().toEpochMilli()
+        val selectedMonth = YearMonth.from(nav.selectedDate)
+        val minMonth = if (nav.visibleMonth.isBefore(selectedMonth)) nav.visibleMonth else selectedMonth
+        val maxMonth = if (nav.visibleMonth.isAfter(selectedMonth)) nav.visibleMonth else selectedMonth
+        val rangeStartDate = minMonth.minusMonths(1).atDay(1).minusDays(7)
+        val rangeEndDate = maxMonth.plusMonths(1).atEndOfMonth().plusDays(15)
+        val rangeStartMillis = rangeStartDate.atStartOfDay(zone).toInstant().toEpochMilli()
+        val rangeEndMillis = rangeEndDate.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli() - 1
 
         val markers = mutableMapOf<LocalDate, MutableList<CalendarEvent>>()
         val todoMarkers = mutableMapOf<LocalDate, MutableList<TodoItem>>()
+        val occurrencesByDate = mutableMapOf<LocalDate, MutableList<EventOccurrence>>()
         val dayStart = nav.selectedDate.atStartOfDay(zone).toInstant().toEpochMilli()
         val dayEnd = nav.selectedDate.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli() - 1
         val dayOccurrences = mutableListOf<EventOccurrence>()
@@ -95,39 +104,49 @@ class CalendarViewModel @Inject constructor(
                 ev.startAtMillis,
                 ev.endAtMillis,
                 ev.recurrence,
-                monthStart,
-                monthEnd,
+                rangeStartMillis,
+                rangeEndMillis,
                 zone
             )
             for ((s, e) in expanded) {
+                val occ = EventOccurrence(ev, s, e)
                 var d = Instant.ofEpochMilli(s).atZone(zone).toLocalDate()
                 val endLocal = Instant.ofEpochMilli((e - 1).coerceAtLeast(s)).atZone(zone).toLocalDate()
                 while (!d.isAfter(endLocal)) {
                     markers.getOrPut(d) { mutableListOf() }.add(ev)
+                    occurrencesByDate.getOrPut(d) { mutableListOf() }.add(occ)
                     d = d.plusDays(1)
                 }
                 if (s <= dayEnd && e >= dayStart) {
-                    dayOccurrences.add(EventOccurrence(ev, s, e))
+                    dayOccurrences.add(occ)
                 }
             }
         }
 
+        val sortedOccurrencesByDate = occurrencesByDate.mapValues { (_, list) ->
+            list.sortedBy { it.startMillis }
+        }
+
         for (todo in todos) {
             val due = todo.dueAtMillis ?: continue
-            if (due in monthStart..monthEnd) {
+            if (due in rangeStartMillis..rangeEndMillis) {
                 val dueDate = Instant.ofEpochMilli(due).atZone(zone).toLocalDate()
                 todoMarkers.getOrPut(dueDate) { mutableListOf() }.add(todo)
             }
         }
 
+        val todoComparator = compareBy<TodoItem> { it.isCompleted }
+            .thenBy { !it.hasDueTime }
+            .thenBy { it.dueAtMillis ?: Long.MAX_VALUE }
+
+        val sortedTodoMarkers = todoMarkers.mapValues { (_, list) ->
+            list.sortedWith(todoComparator)
+        }
+
         val dayTodos = todos.filter { todo ->
             val due = todo.dueAtMillis ?: return@filter false
             due in dayStart..dayEnd
-        }.sortedWith(
-            compareBy<TodoItem> { it.isCompleted }
-                .thenBy { !it.hasDueTime }
-                .thenBy { it.dueAtMillis ?: Long.MAX_VALUE }
-        )
+        }.sortedWith(todoComparator)
 
         val dayNotes = if (prefs.calendarShowNotesOverlay) {
             allNotes.filter { n -> (n.createdAt in dayStart..dayEnd) || (n.updatedAt in dayStart..dayEnd) }
@@ -146,7 +165,10 @@ class CalendarViewModel @Inject constructor(
             showTimedTodosOnTimeline = prefs.calendarShowTimedTodosOnTimeline,
             customHolidayJson = prefs.customHolidayJson,
             monthEventMarkers = markers,
-            monthTodoMarkers = todoMarkers,
+            monthTodoMarkers = sortedTodoMarkers,
+            eventsByDate = sortedOccurrencesByDate,
+            precomputedStartDate = rangeStartDate,
+            precomputedEndDate = rangeEndDate,
             selectedDayEvents = dayOccurrences.sortedBy { it.startMillis },
             selectedDayTodos = dayTodos,
             selectedDayNotes = dayNotes,
@@ -173,6 +195,14 @@ class CalendarViewModel @Inject constructor(
         val next = visibleMonth.value.plusMonths(delta)
         visibleMonth.value = next
         selectedDate.value = next.atDay(selectedDate.value.dayOfMonth.coerceAtMost(next.lengthOfMonth()))
+    }
+
+    fun selectMonth(month: YearMonth) {
+        if (visibleMonth.value == month && YearMonth.from(selectedDate.value) == month) return
+        visibleMonth.value = month
+        if (YearMonth.from(selectedDate.value) != month) {
+            selectedDate.value = month.atDay(selectedDate.value.dayOfMonth.coerceAtMost(month.lengthOfMonth()))
+        }
     }
 
     fun shiftWeek(deltaWeeks: Long) {

@@ -1,6 +1,8 @@
 package com.creamini.app.feature.memo
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -516,7 +518,12 @@ fun MemoListScreen(
                                     if (inSelectionMode) viewModel.toggleSelection(note.id)
                                     else onOpenMemo(note.id)
                                 },
-                                onLongClick = { viewModel.toggleSelection(note.id) }
+                                onLongClick = { viewModel.toggleSelection(note.id) },
+                                modifier = Modifier.animateItem(
+                                    fadeInSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
+                                    placementSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
+                                    fadeOutSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow)
+                                )
                             )
                         }
                     }
@@ -539,7 +546,12 @@ fun MemoListScreen(
                                     if (inSelectionMode) viewModel.toggleSelection(note.id)
                                     else onOpenMemo(note.id)
                                 },
-                                onLongClick = { viewModel.toggleSelection(note.id) }
+                                onLongClick = { viewModel.toggleSelection(note.id) },
+                                modifier = Modifier.animateItem(
+                                    fadeInSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
+                                    placementSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
+                                    fadeOutSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow)
+                                )
                             )
                         }
                     }
@@ -695,7 +707,8 @@ private fun MemoCardItem(
     isSelected: Boolean,
     isCompact: Boolean,
     onClick: () -> Unit,
-    onLongClick: () -> Unit
+    onLongClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val s = CreaminiThemeTokens.strings
     val borderColor = if (isSelected) {
@@ -710,7 +723,7 @@ private fun MemoCardItem(
         onLongClick = onLongClick,
         borderColor = borderColor,
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .then(
                 if (isSelected) {
@@ -1021,7 +1034,13 @@ fun ArchiveScreen(
                     CreaminiCard(
                         colorKey = note.colorKey,
                         onClick = { onOpenNote(note.id, isAiChat) },
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .animateItem(
+                                fadeInSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
+                                placementSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
+                                fadeOutSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow)
+                            )
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -1146,7 +1165,13 @@ fun TrashScreen(
                     val remainingDays = computeRemainingTrashDays(note.deletedAt ?: note.updatedAt)
                     CreaminiCard(
                         colorKey = note.colorKey,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .animateItem(
+                                fadeInSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
+                                placementSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
+                                fadeOutSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow)
+                            )
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,

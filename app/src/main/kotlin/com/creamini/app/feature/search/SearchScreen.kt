@@ -1,6 +1,8 @@
 package com.creamini.app.feature.search
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -538,11 +540,16 @@ fun SearchScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 32.dp)
                     ) {
-                        items(items = state.results, key = { "${it.itemType}_${it.itemId}" }) { item ->
+                        items(items = state.results, key = { "${it.itemType.name}_${it.itemId}" }) { item ->
                             SearchResultCard(
                                 item = item,
                                 query = state.filter.query,
-                                onClick = { openResult(item) }
+                                onClick = { openResult(item) },
+                                modifier = Modifier.animateItem(
+                                    fadeInSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
+                                    placementSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
+                                    fadeOutSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow)
+                                )
                             )
                         }
                     }
@@ -567,7 +574,8 @@ private fun FilterGroupLabel(text: String) {
 private fun SearchResultCard(
     item: SearchResultItem,
     query: String,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val ext = CreaminiThemeTokens.colors
     val s = CreaminiThemeTokens.strings
@@ -579,7 +587,7 @@ private fun SearchResultCard(
     }
 
     CreaminiCard(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
         colorKey = item.colorKey,
         onClick = onClick,
         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)

@@ -160,6 +160,8 @@ fun CreaminiTheme(
     val animatedHlSoftBg by rememberAnimatedColor(activeHighlight.softBg)
     val animatedHlBorder by rememberAnimatedColor(activeHighlight.border)
     val animatedHlInk by rememberAnimatedColor(activeHighlight.ink)
+    val animatedHlSolidBg by rememberAnimatedColor(activeHighlight.solidBg)
+    val animatedHlQuoteInk by rememberAnimatedColor(activeHighlight.quoteInk)
     val animatedExt = targetExt.copy(
         surfaceElevated = elevatedSurface,
         codeSurface = codeSurface,
@@ -167,7 +169,9 @@ fun CreaminiTheme(
         activeHighlight = activeHighlight.copy(
             softBg = animatedHlSoftBg,
             border = animatedHlBorder,
-            ink = animatedHlInk
+            ink = animatedHlInk,
+            solidBg = animatedHlSolidBg,
+            quoteInk = animatedHlQuoteInk
         )
     )
 

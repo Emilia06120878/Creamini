@@ -104,10 +104,13 @@ interface NoteDao {
         SELECT * FROM notes
         WHERE type = 'AI_CHAT'
           AND isPrivate = 0 AND isArchived = 0 AND deletedAt IS NULL
-        ORDER BY isPinned DESC, updatedAt DESC
+        ORDER BY isPinned DESC, sortOrder ASC, updatedAt DESC
         """
     )
     fun observeActiveAiChats(): Flow<List<NoteEntity>>
+
+    @Query("SELECT MIN(sortOrder) FROM notes WHERE type = 'AI_CHAT' AND deletedAt IS NULL")
+    suspend fun getMinAiChatSortOrder(): Int?
 
     @Query(
         """
@@ -214,6 +217,9 @@ interface AiAnnotationDao {
 
     @Query("SELECT * FROM ai_annotations")
     suspend fun getAll(): List<AiAnnotationEntity>
+
+    @Query("SELECT COUNT(*) FROM ai_annotations")
+    fun observeTotalCount(): Flow<Int>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(annotation: AiAnnotationEntity)

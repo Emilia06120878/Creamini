@@ -10,9 +10,13 @@ import com.creamini.core.designsystem.theme.DarkColorScheme
 import com.creamini.core.designsystem.theme.DarkExtendedColors
 import com.creamini.core.designsystem.theme.LightColorScheme
 import com.creamini.core.designsystem.theme.LightExtendedColors
+import com.creamini.core.designsystem.theme.MARKDOWN_HEADING_COLOR_PRESETS
 import com.creamini.core.designsystem.theme.ResolvedTheme
 import com.creamini.core.designsystem.theme.applyHighlightAccent
+import com.creamini.core.designsystem.theme.defaultMarkdownHeadingColors
+import com.creamini.core.designsystem.theme.normalizeHexColor
 import com.creamini.core.designsystem.theme.resolveHighlightPalette
+import com.creamini.core.designsystem.theme.resolveMarkdownHeadingColors
 import com.creamini.core.designsystem.theme.resolveTheme
 import com.creamini.core.designsystem.theme.toCssThemeVariables
 import com.creamini.core.model.AppLanguage
@@ -23,6 +27,7 @@ import com.creamini.core.model.ThemeMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -85,17 +90,18 @@ class ThemeResolutionTest {
 
     @Test
     fun cssVariables_creamMatchesSpecAndStylesCss() {
+        // v0.1.2 Whipped Vanilla Cream palette.
         val vars = toCssThemeVariables(ResolvedTheme.CREAM)
-        assertEquals("#FDF6DF", vars["--bg"])
-        assertEquals("#FFFBEF", vars["--surface"])
-        assertEquals("#F5E9C6", vars["--surface-variant"])
-        assertEquals("#E8DCBA", vars["--border"])
-        assertEquals("#3A2E21", vars["--text"])
-        assertEquals("#7A6A56", vars["--text-muted"])
-        assertEquals("#B8791E", vars["--primary"])
-        assertEquals("#F3DFA8", vars["--primary-container"])
-        assertEquals("#F6ECCE", vars["--code-bg"])
-        assertEquals("#E5D6AE", vars["--code-border"])
+        assertEquals("#FAF6F0", vars["--bg"])
+        assertEquals("#FFFEFA", vars["--surface"])
+        assertEquals("#F2EBE1", vars["--surface-variant"])
+        assertEquals("#EAE1D5", vars["--border"])
+        assertEquals("#2E2620", vars["--text"])
+        assertEquals("#7B6F63", vars["--text-muted"])
+        assertEquals("#BF7E45", vars["--primary"])
+        assertEquals("#F4E2CC", vars["--primary-container"])
+        assertEquals("#F4EEE5", vars["--code-bg"])
+        assertEquals("#E7DDD0", vars["--code-border"])
         assertEquals("16px", vars["--font-size"])
         assertEquals("1.6", vars["--line-height"])
         assertEquals(false, vars["isDark"])
@@ -109,10 +115,11 @@ class ThemeResolutionTest {
         assertEquals("#4A6FA5", light["--primary"])
         assertEquals(false, light["isDark"])
 
+        // v0.1.2 refined Dark contract.
         val dark = toCssThemeVariables(ResolvedTheme.DARK)
-        assertEquals("#121214", dark["--bg"])
-        assertEquals("#1C1C1F", dark["--surface"])
-        assertEquals("#D9A75A", dark["--primary"])
+        assertEquals("#131316", dark["--bg"])
+        assertEquals("#1C1C21", dark["--surface"])
+        assertEquals("#DFB16B", dark["--primary"])
         assertEquals(true, dark["isDark"])
     }
 
@@ -146,9 +153,9 @@ class ThemeResolutionTest {
             assertNotEquals(lightPair.tint, darkPair.tint)
         }
 
-        assertEquals(Color(0xFFFDF6DF), CreamColorScheme.background)
+        assertEquals(Color(0xFFFAF6F0), CreamColorScheme.background)
         assertEquals(Color(0xFFF7F8FA), LightColorScheme.background)
-        assertEquals(Color(0xFF121214), DarkColorScheme.background)
+        assertEquals(Color(0xFF131316), DarkColorScheme.background)
         assertEquals(Color(0xFF4F8A5B), cream.success)
         assertEquals(Color(0xFF12B76A), light.success)
         assertEquals(Color(0xFF52C480), dark.success)
@@ -203,7 +210,9 @@ class ThemeResolutionTest {
                     "accentPrimary" to palette.accentPrimary,
                     "onAccentPrimary" to palette.onAccentPrimary,
                     "accentContainer" to palette.accentContainer,
-                    "onAccentContainer" to palette.onAccentContainer
+                    "onAccentContainer" to palette.onAccentContainer,
+                    "solidBg" to palette.solidBg,
+                    "quoteInk" to palette.quoteInk
                 )
                 for ((name, color) in swatchAndInk) {
                     assertTrue("$label $name must not be Color.Unspecified", color != Color.Unspecified)
@@ -301,22 +310,27 @@ class ThemeResolutionTest {
             )
             assertValidRgba(cssVar, vars[cssVar])
         }
-        assertEquals(
-            setOf("--hl-yellow", "--hl-pink", "--hl-red", "--hl-green", "--hl-blue", "--hl-purple"),
-            vars.keys.filter { it.startsWith("--hl-") }.toSet()
+        // v0.1.2 adds syntax-highlighting variables sharing the --hl-* prefix, so only require the
+        // six highlight-color keys to be present rather than an exact key set.
+        val highlightColorCssKeys = setOf(
+            "--hl-yellow", "--hl-pink", "--hl-red", "--hl-green", "--hl-blue", "--hl-purple"
+        )
+        assertTrue(
+            "expected all 6 highlight color CSS variables, got ${vars.keys.filter { it.startsWith("--hl-") }}",
+            vars.keys.containsAll(highlightColorCssKeys)
         )
 
         // App accent override updates --primary / --primary-container ...
         assertEquals("--primary", "#C24378", vars["--primary"])
         assertEquals("--primary-container", "#FBE1EC", vars["--primary-container"])
         // ... while the canvas stays untouched.
-        assertEquals("--bg", "#FDF6DF", vars["--bg"])
-        assertEquals("--surface", "#FFFBEF", vars["--surface"])
+        assertEquals("--bg", "#FAF6F0", vars["--bg"])
+        assertEquals("--surface", "#FFFEFA", vars["--surface"])
 
         // Baseline (accent override off) keeps the classic primary and YELLOW user highlight.
         val baseline = toCssThemeVariables(ResolvedTheme.CREAM)
-        assertEquals("--primary", "#B8791E", baseline["--primary"])
-        assertEquals("--primary-container", "#F3DFA8", baseline["--primary-container"])
+        assertEquals("--primary", "#BF7E45", baseline["--primary"])
+        assertEquals("--primary-container", "#F4E2CC", baseline["--primary-container"])
         assertEquals("rgba(246, 211, 101, 0.48)", baseline["--user-hl-bg"])
         assertEquals("rgba(212, 154, 26, 0.68)", baseline["--user-hl-border"])
         assertEquals("#7D5200", baseline["--user-hl-ink"])
@@ -333,8 +347,58 @@ class ThemeResolutionTest {
         assertEquals("rgba(96, 165, 250, 0.65)", darkBlue["--user-hl-border"])
         assertEquals("#BAE0FD", darkBlue["--user-hl-ink"])
         // Without applyHighlightAsAppAccent the base dark primary remains untouched.
-        assertEquals("#D9A75A", darkBlue["--primary"])
-        assertEquals("#3A2F1D", darkBlue["--primary-container"])
+        assertEquals("#DFB16B", darkBlue["--primary"])
+        assertEquals("#3A2F1F", darkBlue["--primary-container"])
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // v0.1.2: opaque highlight tokens & syntax highlighting CSS contracts
+    // ---------------------------------------------------------------------------------------------
+
+    private val hexColorPattern = Regex("^#[0-9A-Fa-f]{6}$")
+
+    private fun isValidCssColor(value: String): Boolean =
+        hexColorPattern.matches(value) || rgbaPattern.matches(value)
+
+    @Test
+    fun highlightPalettes_solidBgAndQuoteInkAreFullyOpaqueAcrossAll18Combinations() {
+        var combinations = 0
+        for (key in HighlightColorKey.entries) {
+            for (resolved in ResolvedTheme.entries) {
+                combinations++
+                val palette = resolveHighlightPalette(key, resolved)
+                val label = "$key/$resolved"
+                assertTrue("$label solidBg must not be Color.Unspecified", palette.solidBg != Color.Unspecified)
+                assertTrue("$label quoteInk must not be Color.Unspecified", palette.quoteInk != Color.Unspecified)
+                assertEquals("$label solidBg must be 100% opaque", 1f, palette.solidBg.alpha, 0.0001f)
+                assertEquals("$label quoteInk must be 100% opaque", 1f, palette.quoteInk.alpha, 0.0001f)
+            }
+        }
+        assertEquals(18, combinations)
+    }
+
+    @Test
+    fun cssVariables_emitsUserHlTextHexAndAllEightSyntaxHighlightVarsForEveryTheme() {
+        val syntaxKeys = listOf(
+            "--hl-kw", "--hl-fn", "--hl-str", "--hl-num",
+            "--hl-type", "--hl-var", "--hl-comment", "--hl-meta"
+        )
+        for (resolved in ResolvedTheme.entries) {
+            val vars = toCssThemeVariables(resolved)
+            val textColor = vars["--user-hl-text"] as? String
+            assertTrue(
+                "$resolved --user-hl-text must be a valid 7-char hex color but was ${vars["--user-hl-text"]}",
+                textColor != null && textColor.length == 7 && hexColorPattern.matches(textColor)
+            )
+            for (cssKey in syntaxKeys) {
+                val css = vars[cssKey] as? String
+                assertTrue("$resolved missing syntax highlight CSS variable $cssKey", css != null && css.isNotBlank())
+                assertTrue(
+                    "$resolved $cssKey should be a valid CSS color but was $css",
+                    isValidCssColor(css!!)
+                )
+            }
+        }
     }
 
     @Test
@@ -363,5 +427,120 @@ class ThemeResolutionTest {
         assertEquals("奶油黄", CreaminiStrings(isEn = false).highlightColorName(HighlightColorKey.YELLOW))
         assertEquals("Follow System", CreaminiStrings(isEn = true).themeName(ThemeMode.SYSTEM))
         assertEquals("跟随系统", CreaminiStrings(isEn = false).themeName(ThemeMode.SYSTEM))
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Multi-level Markdown heading colors & hex normalization
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    fun defaultMarkdownHeadingColors_coversAllSixLevelsAcrossAllThemesWithValidHex() {
+        for (resolved in ResolvedTheme.entries) {
+            val palette = defaultMarkdownHeadingColors(resolved)
+            assertEquals("$resolved must define levels 1..6", setOf(1, 2, 3, 4, 5, 6), palette.keys)
+            for (level in 1..6) {
+                val hex = palette[level]
+                assertTrue(
+                    "$resolved H$level should be a valid 7-char hex color but was $hex",
+                    hex != null && hex.length == 7 && hexColorPattern.matches(hex)
+                )
+            }
+            assertEquals("$resolved H1..H6 should be visually distinct", 6, palette.values.toSet().size)
+        }
+
+        // Cream, Light, and Dark each have distinct theme-tuned palettes.
+        assertNotEquals(
+            defaultMarkdownHeadingColors(ResolvedTheme.CREAM),
+            defaultMarkdownHeadingColors(ResolvedTheme.LIGHT)
+        )
+        assertNotEquals(
+            defaultMarkdownHeadingColors(ResolvedTheme.CREAM),
+            defaultMarkdownHeadingColors(ResolvedTheme.DARK)
+        )
+        assertEquals(12, MARKDOWN_HEADING_COLOR_PRESETS.size)
+        for (preset in MARKDOWN_HEADING_COLOR_PRESETS) {
+            assertEquals(preset.hex, normalizeHexColor(preset.hex))
+            assertTrue(preset.labelZh.isNotBlank())
+            assertTrue(preset.labelEn.isNotBlank())
+        }
+    }
+
+    @Test
+    fun normalizeHexColor_validatesTrimsAndUppercasesHexValues() {
+        assertEquals("#A85D2A", normalizeHexColor("#a85d2a"))
+        assertEquals("#445566", normalizeHexColor("  445566  "))
+        assertEquals("#112233", normalizeHexColor("#112233"))
+        assertNull(normalizeHexColor(null))
+        assertNull(normalizeHexColor(""))
+        assertNull(normalizeHexColor("   "))
+        assertNull(normalizeHexColor("#123"))
+        assertNull(normalizeHexColor("##112233"))
+        assertNull(normalizeHexColor("#GGGGGG"))
+        assertNull(normalizeHexColor("invalid"))
+    }
+
+    @Test
+    fun toCssThemeVariables_headingColors_supportsDefaultsCustomOverridesAndDisabledFallback() {
+        // 1. Default colored headings match defaultMarkdownHeadingColors across all 3 themes
+        for (resolved in ResolvedTheme.entries) {
+            val vars = toCssThemeVariables(resolved)
+            val expectedDefaults = defaultMarkdownHeadingColors(resolved)
+            for (level in 1..6) {
+                assertEquals(
+                    "$resolved default --md-h$level-color",
+                    expectedDefaults.getValue(level),
+                    vars["--md-h$level-color"]
+                )
+            }
+        }
+
+        // 2. Custom overrides normalize valid hex values, preserve defaults for uncustomized levels,
+        //    and safely ignore invalid hex strings.
+        val creamDefaults = defaultMarkdownHeadingColors(ResolvedTheme.CREAM)
+        val overridden = toCssThemeVariables(
+            resolved = ResolvedTheme.CREAM,
+            coloredHeadings = true,
+            customHeadingColors = mapOf(
+                1 to "#112233",
+                3 to "445566",
+                4 to "not-a-color",
+                5 to "  #aBcDeF "
+            )
+        )
+        assertEquals("#112233", overridden["--md-h1-color"])
+        assertEquals(creamDefaults.getValue(2), overridden["--md-h2-color"])
+        assertEquals("#445566", overridden["--md-h3-color"])
+        assertEquals(creamDefaults.getValue(4), overridden["--md-h4-color"])
+        assertEquals("#ABCDEF", overridden["--md-h5-color"])
+        assertEquals(creamDefaults.getValue(6), overridden["--md-h6-color"])
+
+        // 3. coloredHeadings = false falls back to uniform text color (--text for H1..H5, --text-muted for H6)
+        for (resolved in ResolvedTheme.entries) {
+            val uniform = toCssThemeVariables(
+                resolved = resolved,
+                coloredHeadings = false,
+                customHeadingColors = mapOf(1 to "#112233", 6 to "#445566")
+            )
+            for (level in 1..5) {
+                assertEquals(
+                    "$resolved disabled coloredHeadings H$level should match --text",
+                    uniform["--text"],
+                    uniform["--md-h$level-color"]
+                )
+            }
+            assertEquals(
+                "$resolved disabled coloredHeadings H6 should match --text-muted",
+                uniform["--text-muted"],
+                uniform["--md-h6-color"]
+            )
+            assertEquals(
+                uniform["--text"],
+                resolveMarkdownHeadingColors(resolved, coloredHeadings = false)[1]
+            )
+            assertEquals(
+                uniform["--text-muted"],
+                resolveMarkdownHeadingColors(resolved, coloredHeadings = false)[6]
+            )
+        }
     }
 }

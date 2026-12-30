@@ -107,7 +107,11 @@ data class MarkdownRenderSettings(
     val showCodeLineNumbers: Boolean = false,
     val enableLatex: Boolean = true,
     val enableMermaid: Boolean = true,
-    val defaultFoldThinking: Boolean = true
+    val defaultFoldThinking: Boolean = true,
+    val treatBlockquoteAsThinking: Boolean = true,
+    val coloredHeadings: Boolean = true,
+    val headingColors: Map<Int, String> = emptyMap(),
+    val codeFontScale: Float = 1.0f
 )
 
 @Serializable

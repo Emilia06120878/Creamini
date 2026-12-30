@@ -82,6 +82,8 @@ private fun buildRenderOptionsJson(settings: MarkdownRenderSettings, isEnglish: 
             "enableLatex" to settings.enableLatex,
             "enableMermaid" to settings.enableMermaid,
             "defaultFoldThinking" to settings.defaultFoldThinking,
+            "treatBlockquoteAsThinking" to settings.treatBlockquoteAsThinking,
+            "codeFontScale" to settings.codeFontScale,
             "lang" to if (isEnglish) "en" else "zh"
         )
     ).toString()
@@ -103,7 +105,8 @@ fun OfflineMarkdownReaderWebView(
     onFindResult: (Int, Int) -> Unit,
     onSelectionChanged: (TextSelectionPayload?) -> Unit,
     onAnnotationClicked: (String) -> Unit,
-    onMermaidZoom: (String) -> Unit
+    onMermaidZoom: (String) -> Unit,
+    onCodeFontScaleChanged: (Float) -> Unit = {}
 ) {
     val context = LocalContext.current
     val json = remember { Json { ignoreUnknownKeys = true; encodeDefaults = true } }
@@ -117,6 +120,7 @@ fun OfflineMarkdownReaderWebView(
     val latestSel by rememberUpdatedState(onSelectionChanged)
     val latestAnnClick by rememberUpdatedState(onAnnotationClicked)
     val latestMermaid by rememberUpdatedState(onMermaidZoom)
+    val latestCodeFontScaleChanged by rememberUpdatedState(onCodeFontScaleChanged)
     val latestIsEnglish by rememberUpdatedState(isEnglish)
 
     val assetLoader = remember(context) {
@@ -187,6 +191,11 @@ fun OfflineMarkdownReaderWebView(
                     fun openMermaidZoom(svgHtml: String) {
                         post { latestMermaid(svgHtml) }
                     }
+
+                    @JavascriptInterface
+                    fun onCodeFontScaleChanged(scale: Float) {
+                        post { latestCodeFontScaleChanged(scale) }
+                    }
                 },
                 "AndroidBridge"
             )
@@ -211,6 +220,22 @@ fun OfflineMarkdownReaderWebView(
         }
     }
 
+    val renderRelevantSettings = remember(
+        markdownSettings.highlightQuotedText,
+        markdownSettings.codeWrapLines,
+        markdownSettings.showCodeLineNumbers,
+        markdownSettings.enableLatex,
+        markdownSettings.enableMermaid,
+        markdownSettings.defaultFoldThinking,
+        markdownSettings.treatBlockquoteAsThinking
+    ) {
+        markdownSettings.copy(
+            codeFontScale = 1.0f,
+            coloredHeadings = true,
+            headingColors = emptyMap()
+        )
+    }
+
     LaunchedEffect(pageLoaded, markdownSettings, isEnglish, themeCssVars) {
         if (!pageLoaded) return@LaunchedEffect
         val optionsJson = buildRenderOptionsJson(markdownSettings, isEnglish)
@@ -221,7 +246,7 @@ fun OfflineMarkdownReaderWebView(
         )
     }
 
-    LaunchedEffect(pageLoaded, markdown, annotations, markdownSettings, isEnglish) {
+    LaunchedEffect(pageLoaded, markdown, annotations, renderRelevantSettings, isEnglish) {
         if (!pageLoaded) return@LaunchedEffect
         val optionsJson = buildRenderOptionsJson(markdownSettings, isEnglish)
         val varsJson = JSONObject(themeCssVars).toString()

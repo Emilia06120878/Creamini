@@ -19,6 +19,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,6 +28,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -65,6 +67,7 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Done
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FindReplace
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FormatBold
 import androidx.compose.material.icons.filled.FormatItalic
 import androidx.compose.material.icons.filled.FormatListNumbered
@@ -115,6 +118,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -132,6 +136,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -141,6 +147,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
@@ -195,6 +202,10 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
 import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
@@ -232,8 +243,10 @@ fun MemoEditorScreen(
 ) {
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val scope = rememberCoroutineScope()
     val s = CreaminiThemeTokens.strings
+    val extColors = CreaminiThemeTokens.colors
     val isEnglish = CreaminiThemeTokens.isEnglish
 
     val observedNote by viewModel.observeNote(noteId).collectAsState(initial = null)
@@ -251,6 +264,46 @@ fun MemoEditorScreen(
     var activeBlockId by remember(noteId) { mutableStateOf<String?>(null) }
     var activeSelection by remember(noteId) { mutableStateOf(TextRange.Zero) }
     var sketchRefreshNonce by remember(noteId) { mutableIntStateOf(0) }
+
+    // Focus management for reliable tap-anywhere-to-write & keyboard popup
+    val focusRequesters = remember(noteId) { mutableMapOf<String, FocusRequester>() }
+    val mdBodyFocusRequester = remember(noteId) { FocusRequester() }
+    var pendingFocusBlockId by remember(noteId) { mutableStateOf<String?>(null) }
+    var pendingMoveCursorToEndBlockId by remember(noteId) { mutableStateOf<String?>(null) }
+    var focusTriggerNonce by remember(noteId) { mutableIntStateOf(0) }
+
+    LaunchedEffect(blocks) {
+        val activeIds = blocks.mapTo(HashSet()) { it.id }
+        focusRequesters.keys.retainAll(activeIds)
+    }
+
+    LaunchedEffect(pendingFocusBlockId, focusTriggerNonce, blocks, isReadMode) {
+        val targetId = pendingFocusBlockId ?: return@LaunchedEffect
+        if (isReadMode) return@LaunchedEffect
+        if (blocks.none { it.id == targetId }) return@LaunchedEffect
+        repeat(6) {
+            val requester = focusRequesters[targetId]
+            if (requester != null) {
+                val focused = runCatching { requester.requestFocus() }.isSuccess
+                if (focused) {
+                    keyboardController?.show()
+                    pendingFocusBlockId = null
+                    return@LaunchedEffect
+                }
+            }
+            delay(32L)
+        }
+        pendingFocusBlockId = null
+    }
+
+    fun requestFocusOnBlock(blockId: String, moveCursorToEnd: Boolean = false) {
+        activeBlockId = blockId
+        if (moveCursorToEnd) {
+            pendingMoveCursorToEndBlockId = blockId
+        }
+        pendingFocusBlockId = blockId
+        focusTriggerNonce++
+    }
 
     val undoStack = remember(noteId) { mutableStateListOf<EditorSnapshot>() }
     val redoStack = remember(noteId) { mutableStateListOf<EditorSnapshot>() }
@@ -578,43 +631,141 @@ fun MemoEditorScreen(
         preferences.bodyFontSizeSp,
         preferences.lineHeightMultiplier,
         preferences.highlightColorKey,
-        preferences.applyHighlightAsAppAccent
+        preferences.applyHighlightAsAppAccent,
+        preferences.markdownSettings.coloredHeadings,
+        preferences.markdownSettings.headingColors
     ) {
         toCssThemeVariables(
             resolved = resolvedTheme,
             bodyFontSizeSp = preferences.bodyFontSizeSp,
             lineHeightMultiplier = preferences.lineHeightMultiplier,
             highlightColorKey = preferences.highlightColorKey,
-            applyHighlightAsAppAccent = preferences.applyHighlightAsAppAccent
+            applyHighlightAsAppAccent = preferences.applyHighlightAsAppAccent,
+            coloredHeadings = preferences.markdownSettings.coloredHeadings,
+            customHeadingColors = preferences.markdownSettings.headingColors
         )
     }
 
+    val folderName = remember(currentNote?.folderId, listState.folders) {
+        listState.folders.firstOrNull { it.id == currentNote?.folderId }?.name
+    }
+    val liveCharCount = remember(title, blocks, markdownText, noteType) {
+        val bodyCount = if (noteType == NoteType.MEMO_RICH) {
+            blocks.sumOf { (blockTextOf(it) ?: "").count { ch -> !ch.isWhitespace() } }
+        } else {
+            markdownText.count { !it.isWhitespace() }
+        }
+        title.count { !it.isWhitespace() } + bodyCount
+    }
+
+    fun handleTapRichBlankCanvas() {
+        if (isReadMode) {
+            isReadMode = false
+        }
+        val last = blocks.lastOrNull()
+        if (last != null && isEditableTextBlock(last)) {
+            requestFocusOnBlock(last.id, moveCursorToEnd = true)
+        } else {
+            val newParagraph = RichBlock.Paragraph()
+            pushUndoSnapshot()
+            blocks = blocks + newParagraph
+            isDirty = true
+            requestFocusOnBlock(newParagraph.id, moveCursorToEnd = false)
+        }
+    }
+
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    titleContentColor = MaterialTheme.colorScheme.onBackground,
+                    navigationIconContentColor = MaterialTheme.colorScheme.onBackground,
+                    actionIconContentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                ),
                 title = {
+                    val pillBg = if (extColors.isDark) {
+                        MaterialTheme.colorScheme.surfaceContainerHigh
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainer
+                    }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Text(
-                            text = when {
-                                isReadMode -> s.tr("阅读模式", "Read Mode")
-                                noteType == NoteType.MEMO_MD -> s.tr("Markdown 编辑", "Markdown")
-                                else -> s.tr("编辑备忘", "Edit Memo")
-                            },
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        if (isDirty) {
-                            Box(
-                                modifier = Modifier
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.primary)
-                            )
+                        if (!folderName.isNullOrBlank()) {
+                            Surface(
+                                shape = CircleShape,
+                                color = pillBg,
+                                tonalElevation = 0.dp,
+                                shadowElevation = 0.dp,
+                                border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Folder,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Text(
+                                        text = folderName,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+
+                        // Calming live status pill
+                        val statusDotColor = when {
+                            isReadMode -> MaterialTheme.colorScheme.onSurfaceVariant
+                            isDirty -> extColors.warning
+                            else -> extColors.success
+                        }
+                        val statusLabel = when {
+                            isReadMode -> s.tr("阅读模式", "Reading")
+                            isDirty -> s.tr("编辑中", "Editing")
+                            else -> s.tr("已保存", "Saved")
+                        }
+                        Surface(
+                            shape = CircleShape,
+                            color = pillBg,
+                            tonalElevation = 0.dp,
+                            shadowElevation = 0.dp,
+                            border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(statusDotColor)
+                                )
+                                Text(
+                                    text = statusLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+
+                        if (noteType == NoteType.MEMO_MD) {
+                            HighlightedTextBadge(text = "MD")
                         }
                     }
                 },
@@ -628,43 +779,102 @@ fun MemoEditorScreen(
                 },
                 actions = {
                     if (!isReadMode) {
-                        IconButton(onClick = { performUndo() }, enabled = undoStack.isNotEmpty()) {
-                            Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = s.tr("撤销", "Undo"))
+                        val canUndo = undoStack.isNotEmpty()
+                        val canRedo = redoStack.isNotEmpty()
+                        IconButton(
+                            onClick = { performUndo() },
+                            enabled = canUndo,
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.Undo,
+                                contentDescription = s.tr("撤销", "Undo"),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(
+                                    alpha = if (canUndo) 1f else 0.30f
+                                ),
+                                modifier = Modifier.size(21.dp)
+                            )
                         }
-                        IconButton(onClick = { performRedo() }, enabled = redoStack.isNotEmpty()) {
-                            Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = s.tr("重做", "Redo"))
+                        IconButton(
+                            onClick = { performRedo() },
+                            enabled = canRedo,
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.Redo,
+                                contentDescription = s.tr("重做", "Redo"),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(
+                                    alpha = if (canRedo) 1f else 0.30f
+                                ),
+                                modifier = Modifier.size(21.dp)
+                            )
                         }
                         if (noteType == NoteType.MEMO_MD) {
-                            IconButton(onClick = { mdPreviewMode = !mdPreviewMode }) {
+                            IconButton(
+                                onClick = { mdPreviewMode = !mdPreviewMode },
+                                modifier = Modifier.size(40.dp)
+                            ) {
                                 Icon(
                                     imageVector = if (mdPreviewMode) Icons.Default.Code else Icons.Default.Visibility,
                                     contentDescription = if (mdPreviewMode) {
                                         s.tr("切换源码", "Source")
                                     } else {
                                         s.tr("实时预览", "Preview")
-                                    }
+                                    },
+                                    modifier = Modifier.size(21.dp)
                                 )
                             }
                         }
-                        IconButton(onClick = {
-                            latestFlush()
-                            isReadMode = true
-                            if (noteType == NoteType.MEMO_MD) mdPreviewMode = true
-                        }) {
-                            Icon(Icons.Default.Done, contentDescription = s.tr("完成编辑", "Done editing"))
+                        IconButton(
+                            onClick = {
+                                latestFlush()
+                                keyboardController?.hide()
+                                isReadMode = true
+                                if (noteType == NoteType.MEMO_MD) mdPreviewMode = true
+                            },
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Done,
+                                contentDescription = s.tr("完成编辑", "Done editing"),
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(22.dp)
+                            )
                         }
                     } else {
-                        IconButton(onClick = {
-                            isReadMode = false
-                            if (noteType == NoteType.MEMO_MD) mdPreviewMode = false
-                        }) {
-                            Icon(Icons.Default.Edit, contentDescription = s.tr("进入编辑", "Edit"))
+                        IconButton(
+                            onClick = {
+                                isReadMode = false
+                                if (noteType == NoteType.MEMO_MD) {
+                                    mdPreviewMode = false
+                                } else {
+                                    val target = blocks.lastOrNull { isEditableTextBlock(it) } ?: blocks.firstOrNull()
+                                    if (target != null && isEditableTextBlock(target)) {
+                                        requestFocusOnBlock(target.id, moveCursorToEnd = true)
+                                    }
+                                }
+                            },
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Edit,
+                                contentDescription = s.tr("进入编辑", "Edit"),
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(21.dp)
+                            )
                         }
                     }
 
                     Box {
-                        IconButton(onClick = { showOverflowMenu = true }) {
-                            Icon(Icons.Default.MoreVert, contentDescription = s.tr("更多操作", "More options"))
+                        IconButton(
+                            onClick = { showOverflowMenu = true },
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.MoreVert,
+                                contentDescription = s.tr("更多操作", "More options"),
+                                modifier = Modifier.size(21.dp)
+                            )
                         }
                         DropdownMenu(
                             expanded = showOverflowMenu,
@@ -802,7 +1012,14 @@ fun MemoEditorScreen(
                 FloatingActionButton(
                     onClick = {
                         isReadMode = false
-                        if (noteType == NoteType.MEMO_MD) mdPreviewMode = false
+                        if (noteType == NoteType.MEMO_MD) {
+                            mdPreviewMode = false
+                        } else {
+                            val target = blocks.lastOrNull { isEditableTextBlock(it) } ?: blocks.firstOrNull()
+                            if (target != null && isEditableTextBlock(target)) {
+                                requestFocusOnBlock(target.id, moveCursorToEnd = true)
+                            }
+                        }
                     },
                     containerColor = MaterialTheme.colorScheme.primary,
                     contentColor = MaterialTheme.colorScheme.onPrimary
@@ -964,11 +1181,15 @@ fun MemoEditorScreen(
                     title = title,
                     markdownText = markdownText,
                     tags = currentNote.tags,
+                    updatedAt = currentNote.updatedAt,
+                    charCount = liveCharCount,
+                    colorKey = currentNote.colorKey,
                     isReadMode = isReadMode,
                     isPreviewMode = mdPreviewMode || isReadMode,
                     cssThemeVars = cssThemeVars,
                     preferences = preferences,
                     controller = mdWebController,
+                    bodyFocusRequester = mdBodyFocusRequester,
                     onTitleChange = { newTitle ->
                         pushUndoSnapshot()
                         title = newTitle
@@ -979,6 +1200,16 @@ fun MemoEditorScreen(
                         markdownText = newMd
                         isDirty = true
                     },
+                    onTapBlankCanvas = {
+                        if (isReadMode) {
+                            isReadMode = false
+                            mdPreviewMode = false
+                        }
+                        runCatching { mdBodyFocusRequester.requestFocus() }
+                        keyboardController?.show()
+                    },
+                    onOpenColorPicker = { showColorDialog = true },
+                    onOpenTags = { showTagsDialog = true },
                     onFindResult = { cur, tot ->
                         webFindCurrent = cur
                         webFindTotal = tot
@@ -990,10 +1221,16 @@ fun MemoEditorScreen(
                     title = title,
                     blocks = blocks,
                     tags = currentNote.tags,
+                    updatedAt = currentNote.updatedAt,
+                    charCount = liveCharCount,
+                    colorKey = currentNote.colorKey,
                     isReadMode = isReadMode,
                     findQuery = if (showFindReplace) findQuery else "",
                     preferences = preferences,
                     sketchRefreshNonce = sketchRefreshNonce,
+                    focusRequesterFor = { id -> focusRequesters.getOrPut(id) { FocusRequester() } },
+                    moveCursorToEndBlockId = pendingMoveCursorToEndBlockId,
+                    onConsumedMoveCursorToEnd = { pendingMoveCursorToEndBlockId = null },
                     onTitleChange = { newTitle ->
                         pushUndoSnapshot()
                         title = newTitle
@@ -1001,8 +1238,14 @@ fun MemoEditorScreen(
                     },
                     onEnterEditMode = { blockId ->
                         isReadMode = false
-                        activeBlockId = blockId
+                        if (blockId != null) {
+                            requestFocusOnBlock(blockId, moveCursorToEnd = false)
+                        } else {
+                            activeBlockId = null
+                        }
                     },
+                    onOpenColorPicker = { showColorDialog = true },
+                    onOpenTags = { showTagsDialog = true },
                     onBlockFocused = { blockId -> activeBlockId = blockId },
                     onSelectionChanged = { range -> activeSelection = range },
                     onBlockTextChanged = { idx, newText ->
@@ -1026,7 +1269,7 @@ fun MemoEditorScreen(
                             mutable[idx] = updatedCurrent
                             mutable.add(idx + 1, nextItem)
                             blocks = renumberOrderedLists(mutable)
-                            activeBlockId = nextItem.id
+                            requestFocusOnBlock(nextItem.id, moveCursorToEnd = false)
                         } else {
                             blocks = blocks.toMutableList().apply {
                                 this[idx] = withUpdatedBlockText(oldBlock, newText)
@@ -1107,18 +1350,7 @@ fun MemoEditorScreen(
                         blocks = renumberOrderedLists(mutable.ifEmpty { listOf(RichBlock.Paragraph()) })
                         isDirty = true
                     },
-                    onAppendParagraph = {
-                        val last = blocks.lastOrNull()
-                        if (last is RichBlock.Paragraph && last.text.isEmpty()) {
-                            activeBlockId = last.id
-                        } else {
-                            val p = RichBlock.Paragraph()
-                            pushUndoSnapshot()
-                            blocks = blocks + p
-                            activeBlockId = p.id
-                            isDirty = true
-                        }
-                    },
+                    onTapBlankCanvas = { handleTapRichBlankCanvas() },
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -1458,7 +1690,9 @@ fun MemoEditorScreen(
                                 bodyFontSizeSp = preferences.bodyFontSizeSp,
                                 lineHeightMultiplier = preferences.lineHeightMultiplier,
                                 highlightColorKey = preferences.highlightColorKey,
-                                applyHighlightAsAppAccent = preferences.applyHighlightAsAppAccent
+                                applyHighlightAsAppAccent = preferences.applyHighlightAsAppAccent,
+                                coloredHeadings = preferences.markdownSettings.coloredHeadings,
+                                customHeadingColors = preferences.markdownSettings.headingColors
                             )
                             NoteExporter.printOrExportPdf(context, exportNote, whiteVars)
                             showExportDialog = false
@@ -1473,7 +1707,9 @@ fun MemoEditorScreen(
                                 bodyFontSizeSp = preferences.bodyFontSizeSp,
                                 lineHeightMultiplier = preferences.lineHeightMultiplier,
                                 highlightColorKey = preferences.highlightColorKey,
-                                applyHighlightAsAppAccent = preferences.applyHighlightAsAppAccent
+                                applyHighlightAsAppAccent = preferences.applyHighlightAsAppAccent,
+                                coloredHeadings = preferences.markdownSettings.coloredHeadings,
+                                customHeadingColors = preferences.markdownSettings.headingColors
                             )
                             NoteExporter.printOrExportPdf(context, exportNote, creamVars)
                             showExportDialog = false
@@ -1647,63 +1883,205 @@ private fun LiveRecordingBanner(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
+private fun EditorMetadataStrip(
+    updatedAt: Long,
+    charCount: Int,
+    colorKey: CardColorKey,
+    tags: List<Tag>,
+    isReadMode: Boolean,
+    onOpenColorPicker: () -> Unit,
+    onOpenTags: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val s = CreaminiThemeTokens.strings
+    val extColors = CreaminiThemeTokens.colors
+    val formattedTime = remember(updatedAt, s.isEn) { formatEditorTimestamp(updatedAt, s.isEn) }
+    val chipBg = if (extColors.isDark) {
+        MaterialTheme.colorScheme.surfaceContainerHigh
+    } else {
+        MaterialTheme.colorScheme.surfaceContainer
+    }
+    val marker = extColors.cardColors(colorKey)
+
+    Column(modifier = modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = formattedTime,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f)
+            )
+            Text(
+                text = "·",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+            )
+            Text(
+                text = s.tr("$charCount 字", "$charCount chars"),
+                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f)
+            )
+
+            Spacer(Modifier.weight(1f))
+
+            // Subtle clickable card color swatch dot
+            Box(
+                modifier = Modifier
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onOpenColorPicker
+                    )
+                    .padding(4.dp)
+                    .clip(CircleShape)
+                    .background(marker.strip)
+            )
+
+            if (tags.isEmpty() && !isReadMode) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = chipBg,
+                    tonalElevation = 0.dp,
+                    shadowElevation = 0.dp,
+                    border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.clickable(onClick = onOpenTags)
+                ) {
+                    Text(
+                        text = s.tr("+ 标签", "+ Tag"),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+        }
+
+        if (tags.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                tags.forEach { tag ->
+                    TagChip(
+                        tag = tag.name,
+                        onClick = if (!isReadMode) onOpenTags else null
+                    )
+                }
+                if (!isReadMode) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = chipBg,
+                        tonalElevation = 0.dp,
+                        shadowElevation = 0.dp,
+                        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.clickable(onClick = onOpenTags)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = s.tr("添加标签", "Add tag"),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+        HorizontalDivider(
+            thickness = 0.75.dp,
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun MarkdownNoteContent(
     title: String,
     markdownText: String,
     tags: List<Tag>,
+    updatedAt: Long,
+    charCount: Int,
+    colorKey: CardColorKey,
     isReadMode: Boolean,
     isPreviewMode: Boolean,
     cssThemeVars: Map<String, Any>,
     preferences: AppPreferences,
     controller: MarkdownWebController,
+    bodyFocusRequester: FocusRequester,
     onTitleChange: (String) -> Unit,
     onMarkdownChange: (String) -> Unit,
+    onTapBlankCanvas: () -> Unit,
+    onOpenColorPicker: () -> Unit,
+    onOpenTags: () -> Unit,
     onFindResult: (Int, Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val s = CreaminiThemeTokens.strings
     val isEnglish = CreaminiThemeTokens.isEnglish
+    val titleStyle = MaterialTheme.typography.headlineSmall.copy(
+        fontSize = 24.sp,
+        lineHeight = 32.sp,
+        fontWeight = FontWeight.Bold,
+        color = MaterialTheme.colorScheme.onBackground
+    )
+
     Column(modifier = modifier.fillMaxWidth()) {
         if (!isPreviewMode) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onTapBlankCanvas
+                    )
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 18.dp, vertical = 12.dp)
+                    .padding(horizontal = 20.dp, vertical = 14.dp)
             ) {
                 BasicTextField(
                     value = title,
                     onValueChange = onTitleChange,
                     readOnly = isReadMode,
-                    textStyle = MaterialTheme.typography.headlineSmall.copy(
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onBackground
-                    ),
+                    textStyle = titleStyle,
                     cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                     decorationBox = { inner ->
                         if (title.isEmpty()) {
                             Text(
                                 s.tr("输入标题...", "Title..."),
-                                style = MaterialTheme.typography.headlineSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                                style = titleStyle,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.40f)
                             )
                         }
                         inner()
                     },
                     modifier = Modifier.fillMaxWidth()
                 )
-                if (tags.isNotEmpty()) {
-                    Spacer(Modifier.height(8.dp))
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        tags.forEach { TagChip(tag = it.name) }
-                    }
-                }
-                Spacer(Modifier.height(12.dp))
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(10.dp))
+                EditorMetadataStrip(
+                    updatedAt = updatedAt,
+                    charCount = charCount,
+                    colorKey = colorKey,
+                    tags = tags,
+                    isReadMode = isReadMode,
+                    onOpenColorPicker = onOpenColorPicker,
+                    onOpenTags = onOpenTags
+                )
+                Spacer(Modifier.height(14.dp))
                 BasicTextField(
                     value = markdownText,
                     onValueChange = onMarkdownChange,
@@ -1718,17 +2096,18 @@ private fun MarkdownNoteContent(
                     decorationBox = { inner ->
                         if (markdownText.isEmpty()) {
                             Text(
-                                s.tr("在此编写 Markdown 内容...", "Write Markdown here..."),
+                                s.tr("在此编写 Markdown 内容…", "Write Markdown here…"),
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontFamily = FontFamily.Monospace,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f)
                             )
                         }
                         inner()
                     },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 360.dp)
+                        .heightIn(min = 420.dp)
+                        .focusRequester(bodyFocusRequester)
                 )
             }
         } else {
@@ -1765,12 +2144,20 @@ private fun RichNoteContent(
     title: String,
     blocks: List<RichBlock>,
     tags: List<Tag>,
+    updatedAt: Long,
+    charCount: Int,
+    colorKey: CardColorKey,
     isReadMode: Boolean,
     findQuery: String,
     preferences: AppPreferences,
     sketchRefreshNonce: Int,
+    focusRequesterFor: (String) -> FocusRequester,
+    moveCursorToEndBlockId: String?,
+    onConsumedMoveCursorToEnd: () -> Unit,
     onTitleChange: (String) -> Unit,
     onEnterEditMode: (String?) -> Unit,
+    onOpenColorPicker: () -> Unit,
+    onOpenTags: () -> Unit,
     onBlockFocused: (String) -> Unit,
     onSelectionChanged: (TextRange) -> Unit,
     onBlockTextChanged: (Int, String) -> Unit,
@@ -1783,17 +2170,35 @@ private fun RichNoteContent(
     onOpenFileAttachment: (RichBlock.FileAttachmentBlock) -> Unit,
     onUpdateTable: (Int, RichBlock.TableBlock) -> Unit,
     onDeleteBlock: (Int) -> Unit,
-    onAppendParagraph: () -> Unit,
+    onTapBlankCanvas: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val s = CreaminiThemeTokens.strings
+    val extColors = CreaminiThemeTokens.colors
     val bodySp = preferences.bodyFontSizeSp
     val lineHeightSp = bodySp * preferences.lineHeightMultiplier
+    val titleStyle = MaterialTheme.typography.headlineSmall.copy(
+        fontSize = 24.sp,
+        lineHeight = 32.sp,
+        fontWeight = FontWeight.Bold,
+        color = MaterialTheme.colorScheme.onBackground
+    )
+    val quoteBg = if (extColors.isDark) {
+        MaterialTheme.colorScheme.surfaceContainerHigh
+    } else {
+        MaterialTheme.colorScheme.surfaceContainer
+    }
 
     LazyColumn(
-        modifier = modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+        modifier = modifier
+            .fillMaxWidth()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onTapBlankCanvas
+            ),
+        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         // Title block
         item(key = "editor_title") {
@@ -1802,12 +2207,13 @@ private fun RichNoteContent(
                     SelectionContainer {
                         Text(
                             text = title,
-                            style = MaterialTheme.typography.headlineSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onBackground,
+                            style = titleStyle,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable { onEnterEditMode(null) }
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null
+                                ) { onEnterEditMode(null) }
                         )
                     }
                 }
@@ -1815,17 +2221,14 @@ private fun RichNoteContent(
                 BasicTextField(
                     value = title,
                     onValueChange = onTitleChange,
-                    textStyle = MaterialTheme.typography.headlineSmall.copy(
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onBackground
-                    ),
+                    textStyle = titleStyle,
                     cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                     decorationBox = { inner ->
                         if (title.isEmpty()) {
                             Text(
                                 s.tr("输入标题...", "Title..."),
-                                style = MaterialTheme.typography.headlineSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                                style = titleStyle,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.40f)
                             )
                         }
                         inner()
@@ -1835,17 +2238,17 @@ private fun RichNoteContent(
             }
         }
 
-        // Tags row
-        if (tags.isNotEmpty()) {
-            item(key = "editor_tags") {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.padding(bottom = 4.dp)
-                ) {
-                    tags.forEach { TagChip(tag = it.name) }
-                }
-            }
+        // Editorial metadata sub-header (date, live char count, card color dot, tags, hairline divider)
+        item(key = "editor_metadata") {
+            EditorMetadataStrip(
+                updatedAt = updatedAt,
+                charCount = charCount,
+                colorKey = colorKey,
+                tags = tags,
+                isReadMode = isReadMode,
+                onOpenColorPicker = onOpenColorPicker,
+                onOpenTags = onOpenTags
+            )
         }
 
         // Rich blocks
@@ -1856,7 +2259,14 @@ private fun RichNoteContent(
                         blockId = block.id,
                         text = block.text,
                         spans = block.spans,
-                        placeholder = if (index == 0) s.tr("开始记录灵感...", "Start writing...") else "",
+                        placeholder = if (index == 0) {
+                            s.tr(
+                                "开始记录灵感，或点击下方工具栏添加清单与媒体…",
+                                "Start writing, or use the bar below to add lists & media…"
+                            )
+                        } else {
+                            ""
+                        },
                         textStyle = MaterialTheme.typography.bodyLarge.copy(
                             fontSize = bodySp.sp,
                             lineHeight = lineHeightSp.sp,
@@ -1864,6 +2274,10 @@ private fun RichNoteContent(
                         ),
                         isReadMode = isReadMode,
                         findQuery = findQuery,
+                        focusRequester = focusRequesterFor(block.id),
+                        moveCursorToEnd = moveCursorToEndBlockId == block.id,
+                        onConsumedMoveCursorToEnd = onConsumedMoveCursorToEnd,
+                        minTouchHeightDp = if (index == 0 && !isReadMode) 48 else 0,
                         onEnterEditMode = { onEnterEditMode(block.id) },
                         onFocused = { onBlockFocused(block.id) },
                         onSelectionChanged = onSelectionChanged,
@@ -1885,6 +2299,9 @@ private fun RichNoteContent(
                         textStyle = headingStyle,
                         isReadMode = isReadMode,
                         findQuery = findQuery,
+                        focusRequester = focusRequesterFor(block.id),
+                        moveCursorToEnd = moveCursorToEndBlockId == block.id,
+                        onConsumedMoveCursorToEnd = onConsumedMoveCursorToEnd,
                         onEnterEditMode = { onEnterEditMode(block.id) },
                         onFocused = { onBlockFocused(block.id) },
                         onSelectionChanged = onSelectionChanged,
@@ -1896,9 +2313,9 @@ private fun RichNoteContent(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f))
-                            .padding(vertical = 8.dp, horizontal = 10.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(quoteBg)
+                            .padding(vertical = 10.dp, horizontal = 12.dp)
                     ) {
                         Box(
                             modifier = Modifier
@@ -1921,6 +2338,9 @@ private fun RichNoteContent(
                                 ),
                                 isReadMode = isReadMode,
                                 findQuery = findQuery,
+                                focusRequester = focusRequesterFor(block.id),
+                                moveCursorToEnd = moveCursorToEndBlockId == block.id,
+                                onConsumedMoveCursorToEnd = onConsumedMoveCursorToEnd,
                                 onEnterEditMode = { onEnterEditMode(block.id) },
                                 onFocused = { onBlockFocused(block.id) },
                                 onSelectionChanged = onSelectionChanged,
@@ -1957,6 +2377,9 @@ private fun RichNoteContent(
                                 ),
                                 isReadMode = isReadMode,
                                 findQuery = findQuery,
+                                focusRequester = focusRequesterFor(block.id),
+                                moveCursorToEnd = moveCursorToEndBlockId == block.id,
+                                onConsumedMoveCursorToEnd = onConsumedMoveCursorToEnd,
                                 onEnterEditMode = { onEnterEditMode(block.id) },
                                 onFocused = { onBlockFocused(block.id) },
                                 onSelectionChanged = onSelectionChanged,
@@ -1993,6 +2416,9 @@ private fun RichNoteContent(
                                 ),
                                 isReadMode = isReadMode,
                                 findQuery = findQuery,
+                                focusRequester = focusRequesterFor(block.id),
+                                moveCursorToEnd = moveCursorToEndBlockId == block.id,
+                                onConsumedMoveCursorToEnd = onConsumedMoveCursorToEnd,
                                 onEnterEditMode = { onEnterEditMode(block.id) },
                                 onFocused = { onBlockFocused(block.id) },
                                 onSelectionChanged = onSelectionChanged,
@@ -2031,6 +2457,9 @@ private fun RichNoteContent(
                                 ),
                                 isReadMode = isReadMode,
                                 findQuery = findQuery,
+                                focusRequester = focusRequesterFor(block.id),
+                                moveCursorToEnd = moveCursorToEndBlockId == block.id,
+                                onConsumedMoveCursorToEnd = onConsumedMoveCursorToEnd,
                                 onEnterEditMode = { onEnterEditMode(block.id) },
                                 onFocused = { onBlockFocused(block.id) },
                                 onSelectionChanged = onSelectionChanged,
@@ -2338,13 +2767,17 @@ private fun RichNoteContent(
             }
         }
 
-        // Clickable empty bottom spacer to add/focus paragraph in edit mode
+        // Zero-ripple generous blank canvas below the last block so tapping anywhere immediately enters writing
         item(key = "editor_bottom_spacer") {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(if (isReadMode) 80.dp else 140.dp)
-                    .clickable(enabled = !isReadMode) { onAppendParagraph() }
+                    .heightIn(min = if (isReadMode) 120.dp else 380.dp)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onTapBlankCanvas
+                    )
             )
         }
     }
@@ -2359,6 +2792,10 @@ private fun RichTextBlockRow(
     textStyle: TextStyle,
     isReadMode: Boolean,
     findQuery: String,
+    focusRequester: FocusRequester,
+    moveCursorToEnd: Boolean,
+    onConsumedMoveCursorToEnd: () -> Unit,
+    minTouchHeightDp: Int = 0,
     onEnterEditMode: () -> Unit,
     onFocused: () -> Unit,
     onSelectionChanged: (TextRange) -> Unit,
@@ -2389,7 +2826,10 @@ private fun RichTextBlockRow(
                 style = textStyle,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { onEnterEditMode() }
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { onEnterEditMode() }
             )
         }
     } else {
@@ -2398,6 +2838,13 @@ private fun RichTextBlockRow(
             val clampedStart = tfv.selection.start.coerceIn(0, text.length)
             val clampedEnd = tfv.selection.end.coerceIn(0, text.length)
             tfv = tfv.copy(text = text, selection = TextRange(clampedStart, clampedEnd))
+        }
+        LaunchedEffect(moveCursorToEnd) {
+            if (moveCursorToEnd) {
+                tfv = tfv.copy(selection = TextRange(tfv.text.length))
+                onSelectionChanged(tfv.selection)
+                onConsumedMoveCursorToEnd()
+            }
         }
 
         val visualTransformation = remember(spans, findQuery, highlightBg, findHighlightBg, primaryColor) {
@@ -2433,7 +2880,7 @@ private fun RichTextBlockRow(
                     Text(
                         text = placeholder,
                         style = textStyle.copy(
-                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f)
                         )
                     )
                 }
@@ -2441,6 +2888,11 @@ private fun RichTextBlockRow(
             },
             modifier = Modifier
                 .fillMaxWidth()
+                .then(
+                    if (minTouchHeightDp > 0) Modifier.defaultMinSize(minHeight = minTouchHeightDp.dp)
+                    else Modifier
+                )
+                .focusRequester(focusRequester)
                 .onFocusChanged { focusState ->
                     if (focusState.isFocused) {
                         onFocused()
@@ -2794,22 +3246,25 @@ private fun RichEditorBottomToolbar(
     val s = CreaminiThemeTokens.strings
     Surface(
         color = MaterialTheme.colorScheme.surface,
-        tonalElevation = 2.dp,
-        shadowElevation = 4.dp,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
         modifier = Modifier
             .fillMaxWidth()
             .imePadding()
             .navigationBarsPadding()
     ) {
         Column {
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            HorizontalDivider(
+                thickness = 0.75.dp,
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
+            )
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
             ) {
                 // Block styles
                 ToolbarTextButton("H1", selected = (activeBlock as? RichBlock.Heading)?.level == 1) {
@@ -2883,20 +3338,23 @@ private fun MarkdownEditorBottomToolbar(
     val s = CreaminiThemeTokens.strings
     Surface(
         color = MaterialTheme.colorScheme.surface,
-        tonalElevation = 2.dp,
-        shadowElevation = 4.dp,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
         modifier = Modifier
             .fillMaxWidth()
             .imePadding()
             .navigationBarsPadding()
     ) {
         Column {
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            HorizontalDivider(
+                thickness = 0.75.dp,
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
+            )
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
@@ -2928,16 +3386,20 @@ private fun ToolbarTextButton(
     onClick: () -> Unit
 ) {
     Surface(
-        shape = RoundedCornerShape(8.dp),
+        shape = RoundedCornerShape(10.dp),
         color = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
-        modifier = Modifier.clickable(onClick = onClick)
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
     ) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelLarge,
             fontWeight = FontWeight.SemiBold,
             color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp)
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
         )
     }
 }
@@ -2951,10 +3413,13 @@ private fun ToolbarIconBtn(
     onClick: () -> Unit
 ) {
     Surface(
-        shape = RoundedCornerShape(8.dp),
+        shape = RoundedCornerShape(10.dp),
         color = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
         modifier = Modifier
-            .size(36.dp)
+            .size(38.dp)
+            .clip(RoundedCornerShape(10.dp))
             .clickable(onClick = onClick)
     ) {
         Box(contentAlignment = Alignment.Center) {
@@ -2973,10 +3438,10 @@ private fun ToolbarIconBtn(
 private fun ToolbarVerticalDivider() {
     Box(
         modifier = Modifier
-            .padding(horizontal = 4.dp)
+            .padding(horizontal = 5.dp)
             .width(1.dp)
-            .height(20.dp)
-            .background(MaterialTheme.colorScheme.outlineVariant)
+            .height(18.dp)
+            .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.75f))
     )
 }
 
@@ -3361,6 +3826,29 @@ private fun toggleSpanInRange(
         )
     }
     return result
+}
+
+private fun isEditableTextBlock(block: RichBlock): Boolean = when (block) {
+    is RichBlock.Paragraph,
+    is RichBlock.Heading,
+    is RichBlock.Quote,
+    is RichBlock.BulletItem,
+    is RichBlock.OrderedItem,
+    is RichBlock.ChecklistItem -> true
+    else -> false
+}
+
+private fun formatEditorTimestamp(millis: Long, isEn: Boolean): String {
+    val zone = ZoneId.systemDefault()
+    val dt = Instant.ofEpochMilli(millis).atZone(zone)
+    val today = LocalDate.now(zone)
+    return if (isEn) {
+        val pattern = if (dt.year == today.year) "MMM d · HH:mm" else "MMM d, yyyy · HH:mm"
+        dt.format(DateTimeFormatter.ofPattern(pattern, Locale.US))
+    } else {
+        val pattern = if (dt.year == today.year) "M月d日 HH:mm" else "yyyy年M月d日 HH:mm"
+        dt.format(DateTimeFormatter.ofPattern(pattern, Locale.CHINA))
+    }
 }
 
 private fun blockTextOf(block: RichBlock): String? = when (block) {

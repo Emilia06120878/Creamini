@@ -96,6 +96,12 @@ class NoteRepository @Inject constructor(
 
     suspend fun saveNote(note: Note): Note {
         val now = System.currentTimeMillis()
+        val existing = db.noteDao().getById(note.id)
+        val effectiveSortOrder = if (existing == null && note.type == NoteType.AI_CHAT && note.sortOrder == 0) {
+            (db.noteDao().getMinAiChatSortOrder() ?: 0) - 1
+        } else {
+            note.sortOrder
+        }
         val plain = RichDocConverter.extractPlainText(note.type, note.contentRaw)
         val hash = RichDocConverter.sha256(note.contentRaw)
         val richBlocks = if (note.type == NoteType.MEMO_RICH) RichDocConverter.decode(note.contentRaw).blocks else emptyList()
@@ -118,7 +124,7 @@ class NoteRepository @Inject constructor(
             isArchived = note.isArchived,
             isPrivate = note.isPrivate,
             isConflictCopy = note.isConflictCopy,
-            sortOrder = note.sortOrder,
+            sortOrder = effectiveSortOrder,
             contentHash = hash,
             thumbnailPath = thumb,
             hasImage = richBlocks.any { it is RichBlock.ImageBlock } || note.hasImage,
@@ -249,6 +255,8 @@ class NoteRepository @Inject constructor(
     suspend fun deleteCustomTemplate(id: String) = db.noteTemplateDao().deleteCustomById(id)
 
     // AI Annotations
+    fun observeTotalAnnotationCount(): Flow<Int> = db.aiAnnotationDao().observeTotalCount()
+
     fun observeAnnotations(noteId: String): Flow<List<AiAnnotation>> =
         db.aiAnnotationDao().observeForNote(noteId).map { list ->
             list.map {

@@ -1,16 +1,25 @@
 package com.creamini.app.feature.calendar
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -26,10 +35,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredHeight
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerState
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -72,23 +85,28 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -117,6 +135,8 @@ import com.creamini.core.model.NoteType
 import com.creamini.core.model.TodoItem
 import com.creamini.core.model.TodoPriority
 import com.creamini.core.model.newUuid
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
 import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
@@ -124,6 +144,7 @@ import java.time.LocalTime
 import java.time.YearMonth
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 import java.util.Locale
 import kotlin.math.abs
 
@@ -131,6 +152,14 @@ private const val DEFAULT_HOUR_HEIGHT_DP = 60f
 private const val MIN_HOUR_HEIGHT_DP = 32f
 private const val MAX_HOUR_HEIGHT_DP = 120f
 private val TIME_GUTTER_WIDTH_DP = 52.dp
+private val CALENDAR_DAY_ROW_HEIGHT = 54.dp
+
+private const val MONTH_PAGER_COUNT = 2400
+private const val MONTH_PAGER_CENTER = 1200
+private const val WEEK_PAGER_COUNT = 5200
+private const val WEEK_PAGER_CENTER = 2600
+private const val DAY_PAGER_COUNT = 7300
+private const val DAY_PAGER_CENTER = 3650
 
 private data class EventEditorLaunch(
     val existingEvent: CalendarEvent? = null,
@@ -200,13 +229,8 @@ fun CalendarScreen(
                 MonthWeekAgendaContent(
                     state = state,
                     onSelectDate = { viewModel.selectDate(it) },
+                    onSelectMonth = { viewModel.selectMonth(it) },
                     onSetWeekCollapsed = { viewModel.setWeekCollapsed(it) },
-                    onSwipePrev = {
-                        if (state.isWeekCollapsed) viewModel.shiftWeek(-1) else viewModel.shiftMonth(-1)
-                    },
-                    onSwipeNext = {
-                        if (state.isWeekCollapsed) viewModel.shiftWeek(1) else viewModel.shiftMonth(1)
-                    },
                     onEditEvent = { ev -> editorLaunch = EventEditorLaunch(existingEvent = ev) },
                     onNewEvent = {
                         val defaultHour = (LocalTime.now().hour + 1).coerceIn(8, 22)
@@ -429,6 +453,53 @@ private fun CalendarHeaderBar(
 }
 
 // ---------------------------------------------------------------------------
+// Shared Pager ↔ State Bidirectional Synchronization (Zero Feedback Loops)
+// ---------------------------------------------------------------------------
+
+@Composable
+private fun SyncPagerWithState(
+    pagerState: PagerState,
+    targetPage: Int,
+    onUserSettledPage: (Int) -> Unit
+) {
+    val latestTargetPage by rememberUpdatedState(targetPage)
+    val latestOnUserSettled by rememberUpdatedState(onUserSettledPage)
+    var userDragged by remember(pagerState) { mutableStateOf(false) }
+
+    LaunchedEffect(pagerState.interactionSource) {
+        pagerState.interactionSource.interactions.collect { interaction ->
+            if (interaction is DragInteraction.Start) {
+                userDragged = true
+            }
+        }
+    }
+
+    LaunchedEffect(pagerState) {
+        snapshotFlow { pagerState.isScrollInProgress }
+            .distinctUntilChanged()
+            .collect { scrolling ->
+                if (!scrolling && userDragged) {
+                    userDragged = false
+                    val settled = pagerState.settledPage
+                    if (settled != latestTargetPage) {
+                        latestOnUserSettled(settled)
+                    }
+                }
+            }
+    }
+
+    LaunchedEffect(targetPage) {
+        if (targetPage != pagerState.currentPage) {
+            if (abs(targetPage - pagerState.currentPage) <= 36) {
+                pagerState.animateScrollToPage(targetPage)
+            } else {
+                pagerState.scrollToPage(targetPage)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Mode 1: Month / Week Collapsible Grid + Unified Agenda
 // ---------------------------------------------------------------------------
 
@@ -436,9 +507,8 @@ private fun CalendarHeaderBar(
 private fun MonthWeekAgendaContent(
     state: CalendarUiState,
     onSelectDate: (LocalDate) -> Unit,
+    onSelectMonth: (YearMonth) -> Unit,
     onSetWeekCollapsed: (Boolean) -> Unit,
-    onSwipePrev: () -> Unit,
-    onSwipeNext: () -> Unit,
     onEditEvent: (CalendarEvent) -> Unit,
     onNewEvent: () -> Unit,
     onToggleTodo: (TodoItem) -> Unit,
@@ -448,13 +518,10 @@ private fun MonthWeekAgendaContent(
     modifier: Modifier = Modifier
 ) {
     val s = CreaminiThemeTokens.strings
-    val weeks = remember(state.visibleMonth, state.weekStartsOnMonday) {
-        buildMonthWeeks(state.visibleMonth, state.weekStartsOnMonday)
-    }
-    val selectedWeek = remember(weeks, state.selectedDate) {
-        weeks.firstOrNull { row -> row.any { it == state.selectedDate } } ?: weeks.firstOrNull().orEmpty()
-    }
-    val displayedWeeks = if (state.isWeekCollapsed) listOf(selectedWeek) else weeks
+    val density = LocalDensity.current
+    val coroutineScope = rememberCoroutineScope()
+    val today = remember { LocalDate.now() }
+
     val weekdayLabels = remember(state.weekStartsOnMonday, s.isEn) {
         if (s.isEn) {
             if (state.weekStartsOnMonday) listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
@@ -465,63 +532,81 @@ private fun MonthWeekAgendaContent(
         }
     }
 
-    val currentSwipePrev by rememberUpdatedState(onSwipePrev)
-    val currentSwipeNext by rememberUpdatedState(onSwipeNext)
-    val currentSetWeekCollapsed by rememberUpdatedState(onSetWeekCollapsed)
-    val currentIsCollapsed by rememberUpdatedState(state.isWeekCollapsed)
+    // Continuous 1:1 expand/collapse progress: 0f = single week row, 1f = full 6-row month grid
+    val expandProgress = remember { Animatable(if (state.isWeekCollapsed) 0f else 1f) }
+    var isVerticalDragging by remember { mutableStateOf(false) }
+    val collapsibleHeightPx = with(density) { (CALENDAR_DAY_ROW_HEIGHT * 5).toPx() }
+    val settleSpring = remember {
+        spring<Float>(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMediumLow
+        )
+    }
+
+    LaunchedEffect(state.isWeekCollapsed) {
+        if (!isVerticalDragging) {
+            val target = if (state.isWeekCollapsed) 0f else 1f
+            if (abs(expandProgress.value - target) > 0.001f) {
+                expandProgress.animateTo(target, animationSpec = settleSpring)
+            }
+        }
+    }
+
+    val verticalDraggableState = rememberDraggableState { deltaY ->
+        coroutineScope.launch {
+            val next = (expandProgress.value + deltaY / collapsibleHeightPx).coerceIn(0f, 1f)
+            expandProgress.snapTo(next)
+        }
+    }
+
+    val progress = expandProgress.value
+    val isSettledExpanded = !isVerticalDragging && !expandProgress.isRunning && progress >= 0.999f
+    val isSettledCollapsed = !isVerticalDragging && !expandProgress.isRunning && progress <= 0.001f
+
+    val handlePillColor by animateColorAsState(
+        targetValue = if (isVerticalDragging) {
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.72f)
+        } else {
+            MaterialTheme.colorScheme.outlineVariant
+        },
+        animationSpec = tween(150),
+        label = "dragHandleColor"
+    )
 
     Column(modifier = modifier.fillMaxSize()) {
-        // Collapsible + Horizontally Swipeable Calendar Grid Surface (unified axis-locked gesture)
+        // Collapsible + Horizontally Pageable Calendar Grid Surface
         Surface(
             color = MaterialTheme.colorScheme.surface,
             modifier = Modifier
                 .fillMaxWidth()
-                .pointerInput(Unit) {
-                    val horizontalThresholdPx = 48.dp.toPx()
-                    val verticalThresholdPx = 36.dp.toPx()
-                    val touchSlop = viewConfiguration.touchSlop
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        var totalDx = 0f
-                        var totalDy = 0f
-                        var lockedAxis = 0 // 0 = undecided, 1 = horizontal, 2 = vertical
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val change = event.changes.firstOrNull { it.id == down.id }
-                                ?: event.changes.firstOrNull()
-                                ?: break
-                            if (!change.pressed) {
-                                when (lockedAxis) {
-                                    1 -> if (abs(totalDx) >= horizontalThresholdPx) {
-                                        if (totalDx < 0f) currentSwipeNext() else currentSwipePrev()
-                                    }
-                                    2 -> if (abs(totalDy) >= verticalThresholdPx) {
-                                        if (totalDy < 0f && !currentIsCollapsed) {
-                                            currentSetWeekCollapsed(true)
-                                        } else if (totalDy > 0f && currentIsCollapsed) {
-                                            currentSetWeekCollapsed(false)
-                                        }
-                                    }
-                                }
-                                break
+                .draggable(
+                    state = verticalDraggableState,
+                    orientation = Orientation.Vertical,
+                    onDragStarted = {
+                        isVerticalDragging = true
+                    },
+                    onDragStopped = { velocityY ->
+                        isVerticalDragging = false
+                        coroutineScope.launch {
+                            val velocityThreshold = with(density) { 400.dp.toPx() }
+                            val target = when {
+                                velocityY > velocityThreshold -> 1f
+                                velocityY < -velocityThreshold -> 0f
+                                else -> if (expandProgress.value >= 0.5f) 1f else 0f
                             }
-                            val delta = change.positionChange()
-                            totalDx += delta.x
-                            totalDy += delta.y
-                            if (lockedAxis == 0 && (abs(totalDx) > touchSlop || abs(totalDy) > touchSlop)) {
-                                lockedAxis = if (abs(totalDx) > abs(totalDy)) 1 else 2
-                            }
-                            if (lockedAxis != 0) {
-                                change.consume()
-                            }
+                            expandProgress.animateTo(
+                                targetValue = target,
+                                animationSpec = settleSpring,
+                                initialVelocity = (velocityY / collapsibleHeightPx).coerceIn(-6f, 6f)
+                            )
+                            onSetWeekCollapsed(target == 0f)
                         }
                     }
-                }
+                )
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .animateContentSize()
                     .padding(horizontal = 8.dp)
             ) {
                 // Weekday Header Row
@@ -551,39 +636,62 @@ private fun MonthWeekAgendaContent(
                     }
                 }
 
-                // Month or Collapsed Week Grid
-                displayedWeeks.forEach { week ->
-                    Row(modifier = Modifier.fillMaxWidth()) {
-                        week.forEach { date ->
-                            CalendarDayCell(
-                                date = date,
-                                isInVisibleMonth = YearMonth.from(date) == state.visibleMonth,
-                                isSelected = date == state.selectedDate,
-                                isToday = date == LocalDate.now(),
-                                customHolidayJson = state.customHolidayJson,
-                                events = state.monthEventMarkers[date].orEmpty(),
-                                todos = state.monthTodoMarkers[date].orEmpty(),
-                                onClick = { onSelectDate(date) },
-                                modifier = Modifier.weight(1f)
+                // Settled Expanded Month HorizontalPager / Settled Collapsed Week HorizontalPager /
+                // Smooth Continuous-Interpolation Transition Grid
+                when {
+                    isSettledExpanded -> {
+                        CalendarMonthPagerGrid(
+                            state = state,
+                            today = today,
+                            onSelectDate = onSelectDate,
+                            onSelectMonth = onSelectMonth
+                        )
+                    }
+
+                    isSettledCollapsed -> {
+                        key(state.weekStartsOnMonday) {
+                            CalendarWeekPagerStrip(
+                                state = state,
+                                today = today,
+                                onSelectDate = onSelectDate
                             )
                         }
                     }
+
+                    else -> {
+                        TransitioningMonthGrid(
+                            state = state,
+                            today = today,
+                            expandProgress = progress,
+                            onSelectDate = onSelectDate
+                        )
+                    }
                 }
 
-                // Gesture Drag Handle Pill (also tappable)
+                // Gesture Drag Handle Pill (also smoothly tappable with spring)
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { onSetWeekCollapsed(!state.isWeekCollapsed) }
+                        .clickable {
+                            val targetCollapsed = expandProgress.targetValue >= 0.5f
+                            val targetProgress = if (targetCollapsed) 0f else 1f
+                            coroutineScope.launch {
+                                expandProgress.animateTo(
+                                    targetValue = targetProgress,
+                                    animationSpec = settleSpring
+                                )
+                                onSetWeekCollapsed(targetCollapsed)
+                            }
+                        }
                         .padding(vertical = 6.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Box(
                         modifier = Modifier
-                            .width(38.dp)
+                            .width(if (isVerticalDragging) 46.dp else 38.dp)
                             .height(4.dp)
                             .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.outlineVariant)
+                            .background(handlePillColor)
                     )
                 }
             }
@@ -624,7 +732,9 @@ private fun MonthWeekAgendaContent(
                         shape = RoundedCornerShape(14.dp),
                         color = MaterialTheme.colorScheme.surface,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .animateItem()
                     ) {
                         Text(
                             text = s.tr("当日暂无日程安排", "No events scheduled for this day"),
@@ -642,7 +752,8 @@ private fun MonthWeekAgendaContent(
                     AgendaEventCard(
                         occurrence = occ,
                         use24HourClock = state.use24HourClock,
-                        onClick = { onEditEvent(occ.event) }
+                        onClick = { onEditEvent(occ.event) },
+                        modifier = Modifier.animateItem()
                     )
                 }
             }
@@ -665,7 +776,9 @@ private fun MonthWeekAgendaContent(
                         shape = RoundedCornerShape(14.dp),
                         color = MaterialTheme.colorScheme.surface,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .animateItem()
                     ) {
                         Text(
                             text = s.tr("当日暂无截止待办", "No todos due on this day"),
@@ -684,7 +797,8 @@ private fun MonthWeekAgendaContent(
                         todo = todo,
                         use24HourClock = state.use24HourClock,
                         onToggle = { onToggleTodo(todo) },
-                        onClick = { onEditTodo(todo) }
+                        onClick = { onEditTodo(todo) },
+                        modifier = Modifier.animateItem()
                     )
                 }
             }
@@ -706,7 +820,9 @@ private fun MonthWeekAgendaContent(
                             shape = RoundedCornerShape(14.dp),
                             color = MaterialTheme.colorScheme.surface,
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .animateItem()
                         ) {
                             Text(
                                 text = s.tr(
@@ -726,8 +842,192 @@ private fun MonthWeekAgendaContent(
                     ) { note ->
                         AgendaNoteCard(
                             note = note,
-                            onClick = { onOpenMemo(note.id, note.type == NoteType.AI_CHAT) }
+                            onClick = { onOpenMemo(note.id, note.type == NoteType.AI_CHAT) },
+                            modifier = Modifier.animateItem()
                         )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CalendarMonthPagerGrid(
+    state: CalendarUiState,
+    today: LocalDate,
+    onSelectDate: (LocalDate) -> Unit,
+    onSelectMonth: (YearMonth) -> Unit
+) {
+    val anchorMonth = remember { YearMonth.now() }
+    val targetPage = remember(state.visibleMonth, anchorMonth) {
+        (MONTH_PAGER_CENTER + ChronoUnit.MONTHS.between(anchorMonth, state.visibleMonth).toInt())
+            .coerceIn(0, MONTH_PAGER_COUNT - 1)
+    }
+    val monthPagerState = rememberPagerState(initialPage = targetPage) { MONTH_PAGER_COUNT }
+
+    SyncPagerWithState(
+        pagerState = monthPagerState,
+        targetPage = targetPage,
+        onUserSettledPage = { settledPage ->
+            val settledMonth = anchorMonth.plusMonths((settledPage - MONTH_PAGER_CENTER).toLong())
+            onSelectMonth(settledMonth)
+        }
+    )
+
+    HorizontalPager(
+        state = monthPagerState,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(CALENDAR_DAY_ROW_HEIGHT * 6)
+    ) { page ->
+        val pageMonth = remember(page, anchorMonth) {
+            anchorMonth.plusMonths((page - MONTH_PAGER_CENTER).toLong())
+        }
+        val weeks = remember(pageMonth, state.weekStartsOnMonday) {
+            buildMonthWeeks(pageMonth, state.weekStartsOnMonday)
+        }
+        Column(modifier = Modifier.fillMaxWidth()) {
+            weeks.forEach { week ->
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    week.forEach { date ->
+                        CalendarDayCell(
+                            date = date,
+                            isInVisibleMonth = YearMonth.from(date) == pageMonth,
+                            isSelected = date == state.selectedDate,
+                            isToday = date == today,
+                            customHolidayJson = state.customHolidayJson,
+                            events = state.monthEventMarkers[date].orEmpty(),
+                            todos = state.monthTodoMarkers[date].orEmpty(),
+                            onClick = { onSelectDate(date) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CalendarWeekPagerStrip(
+    state: CalendarUiState,
+    today: LocalDate,
+    onSelectDate: (LocalDate) -> Unit
+) {
+    val anchorWeekStart = remember(state.weekStartsOnMonday) {
+        startOfWeek(today, state.weekStartsOnMonday)
+    }
+    val targetPage = remember(state.selectedDate, anchorWeekStart, state.weekStartsOnMonday) {
+        val selectedWeekStart = startOfWeek(state.selectedDate, state.weekStartsOnMonday)
+        (WEEK_PAGER_CENTER + ChronoUnit.WEEKS.between(anchorWeekStart, selectedWeekStart).toInt())
+            .coerceIn(0, WEEK_PAGER_COUNT - 1)
+    }
+    val weekPagerState = rememberPagerState(initialPage = targetPage) { WEEK_PAGER_COUNT }
+    val latestSelectedDate by rememberUpdatedState(state.selectedDate)
+
+    SyncPagerWithState(
+        pagerState = weekPagerState,
+        targetPage = targetPage,
+        onUserSettledPage = { settledPage ->
+            val settledWeekStart = anchorWeekStart.plusWeeks((settledPage - WEEK_PAGER_CENTER).toLong())
+            val settledWeekEnd = settledWeekStart.plusDays(6)
+            if (latestSelectedDate.isBefore(settledWeekStart) || latestSelectedDate.isAfter(settledWeekEnd)) {
+                val offset = dayOffsetInWeek(latestSelectedDate, state.weekStartsOnMonday)
+                onSelectDate(settledWeekStart.plusDays(offset.toLong()))
+            }
+        }
+    )
+
+    HorizontalPager(
+        state = weekPagerState,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(CALENDAR_DAY_ROW_HEIGHT)
+    ) { page ->
+        val weekStart = remember(page, anchorWeekStart) {
+            anchorWeekStart.plusWeeks((page - WEEK_PAGER_CENTER).toLong())
+        }
+        val weekDays = remember(weekStart) {
+            List(7) { weekStart.plusDays(it.toLong()) }
+        }
+        Row(modifier = Modifier.fillMaxWidth()) {
+            weekDays.forEach { date ->
+                CalendarDayCell(
+                    date = date,
+                    isInVisibleMonth = true,
+                    isSelected = date == state.selectedDate,
+                    isToday = date == today,
+                    customHolidayJson = state.customHolidayJson,
+                    events = state.monthEventMarkers[date].orEmpty(),
+                    todos = state.monthTodoMarkers[date].orEmpty(),
+                    onClick = { onSelectDate(date) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TransitioningMonthGrid(
+    state: CalendarUiState,
+    today: LocalDate,
+    expandProgress: Float,
+    onSelectDate: (LocalDate) -> Unit
+) {
+    val weeks = remember(state.visibleMonth, state.weekStartsOnMonday) {
+        buildMonthWeeks(state.visibleMonth, state.weekStartsOnMonday)
+    }
+    val selectedRowIndex = remember(weeks, state.selectedDate) {
+        weeks.indexOfFirst { row -> row.any { it == state.selectedDate } }.coerceAtLeast(0)
+    }
+    val clampedProgress = expandProgress.coerceIn(0f, 1f)
+    val nonSelectedAlpha = ((clampedProgress - 0.15f) / 0.85f).coerceIn(0f, 1f)
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        weeks.forEachIndexed { rowIdx, week ->
+            val isSelectedRow = rowIdx == selectedRowIndex
+            val rowHeight = if (isSelectedRow) {
+                CALENDAR_DAY_ROW_HEIGHT
+            } else {
+                CALENDAR_DAY_ROW_HEIGHT * clampedProgress
+            }
+            if (rowHeight > 0.5.dp) {
+                val rowAlpha = if (isSelectedRow) 1f else nonSelectedAlpha
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(rowHeight)
+                        .clipToBounds(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .requiredHeight(CALENDAR_DAY_ROW_HEIGHT)
+                            .graphicsLayer { alpha = rowAlpha }
+                    ) {
+                        week.forEach { date ->
+                            val isInMonth = YearMonth.from(date) == state.visibleMonth
+                            val alphaOverride = if (isSelectedRow && !isInMonth) {
+                                1f - 0.64f * clampedProgress
+                            } else {
+                                null
+                            }
+                            CalendarDayCell(
+                                date = date,
+                                isInVisibleMonth = isInMonth,
+                                monthAlphaOverride = alphaOverride,
+                                isSelected = date == state.selectedDate,
+                                isToday = date == today,
+                                customHolidayJson = state.customHolidayJson,
+                                events = state.monthEventMarkers[date].orEmpty(),
+                                todos = state.monthTodoMarkers[date].orEmpty(),
+                                onClick = { onSelectDate(date) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                     }
                 }
             }
@@ -745,7 +1045,8 @@ private fun CalendarDayCell(
     events: List<CalendarEvent>,
     todos: List<TodoItem>,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    monthAlphaOverride: Float? = null
 ) {
     val s = CreaminiThemeTokens.strings
     val ext = CreaminiThemeTokens.colors
@@ -756,22 +1057,56 @@ private fun CalendarDayCell(
     }
     val hasSpecialLunar = lunar != null &&
         (!lunar.festival.isNullOrBlank() || !lunar.solarTerm.isNullOrBlank())
-    val alpha = if (isInVisibleMonth) 1f else 0.36f
+    val alpha = monthAlphaOverride ?: if (isInVisibleMonth) 1f else 0.36f
     val hasOpenTodo = todos.any { !it.isCompleted }
     val hasAnyTodo = todos.isNotEmpty()
 
+    val bgColor by animateColorAsState(
+        targetValue = when {
+            isSelected -> MaterialTheme.colorScheme.primary
+            isToday -> hl.softBg
+            else -> Color.Transparent
+        },
+        animationSpec = tween(180),
+        label = "dayCellBg"
+    )
+    val dayTextColor by animateColorAsState(
+        targetValue = when {
+            isSelected -> MaterialTheme.colorScheme.onPrimary
+            isToday -> hl.ink
+            else -> MaterialTheme.colorScheme.onSurface.copy(alpha = alpha)
+        },
+        animationSpec = tween(180),
+        label = "dayCellText"
+    )
+    val subTextColor by animateColorAsState(
+        targetValue = when {
+            isSelected -> MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.9f)
+            hasSpecialLunar || (s.isEn && holiday.name.isNotBlank()) -> ext.holidayRed.copy(alpha = alpha)
+            else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = alpha)
+        },
+        animationSpec = tween(180),
+        label = "dayCellSubText"
+    )
+    val selectionScale by animateFloatAsState(
+        targetValue = if (isSelected) 1.04f else 1f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMedium
+        ),
+        label = "dayCellScale"
+    )
+
     Box(
         modifier = modifier
-            .height(54.dp)
+            .height(CALENDAR_DAY_ROW_HEIGHT)
             .padding(2.dp)
+            .graphicsLayer {
+                scaleX = selectionScale
+                scaleY = selectionScale
+            }
             .clip(RoundedCornerShape(12.dp))
-            .background(
-                when {
-                    isSelected -> MaterialTheme.colorScheme.primary
-                    isToday -> hl.softBg
-                    else -> Color.Transparent
-                }
-            )
+            .background(bgColor)
             .then(
                 if (isToday && !isSelected) {
                     Modifier.border(1.dp, hl.border.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
@@ -813,11 +1148,7 @@ private fun CalendarDayCell(
                 text = date.dayOfMonth.toString(),
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = if (isSelected || isToday) FontWeight.Bold else FontWeight.Medium,
-                color = when {
-                    isSelected -> MaterialTheme.colorScheme.onPrimary
-                    isToday -> hl.ink
-                    else -> MaterialTheme.colorScheme.onSurface.copy(alpha = alpha)
-                }
+                color = dayTextColor
             )
             if (!s.isEn && lunar != null) {
                 Text(
@@ -826,11 +1157,7 @@ private fun CalendarDayCell(
                     lineHeight = 11.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    color = when {
-                        isSelected -> MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.9f)
-                        hasSpecialLunar -> ext.holidayRed.copy(alpha = alpha)
-                        else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = alpha)
-                    }
+                    color = subTextColor
                 )
             } else if (s.isEn && holiday.name.isNotBlank()) {
                 Text(
@@ -839,11 +1166,7 @@ private fun CalendarDayCell(
                     lineHeight = 10.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    color = if (isSelected) {
-                        MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.85f)
-                    } else {
-                        ext.holidayRed.copy(alpha = alpha)
-                    }
+                    color = subTextColor
                 )
             }
             Spacer(Modifier.height(2.dp))
@@ -971,7 +1294,8 @@ private fun SelectedDateSummaryBar(
 private fun AgendaEventCard(
     occurrence: EventOccurrence,
     use24HourClock: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val s = CreaminiThemeTokens.strings
     val event = occurrence.event
@@ -987,7 +1311,7 @@ private fun AgendaEventCard(
         colorKey = event.colorKey,
         showAccentStrip = true,
         onClick = onClick,
-        modifier = Modifier.fillMaxWidth()
+        modifier = modifier.fillMaxWidth()
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1053,7 +1377,8 @@ private fun AgendaTodoCard(
     todo: TodoItem,
     use24HourClock: Boolean,
     onToggle: () -> Unit,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val s = CreaminiThemeTokens.strings
     val haptic = LocalHapticFeedback.current
@@ -1067,7 +1392,7 @@ private fun AgendaTodoCard(
     CreaminiCard(
         onClick = onClick,
         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-        modifier = Modifier.fillMaxWidth()
+        modifier = modifier.fillMaxWidth()
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1138,13 +1463,14 @@ private fun AgendaTodoCard(
 @Composable
 private fun AgendaNoteCard(
     note: Note,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val s = CreaminiThemeTokens.strings
     CreaminiCard(
         colorKey = note.colorKey,
         onClick = onClick,
-        modifier = Modifier.fillMaxWidth()
+        modifier = modifier.fillMaxWidth()
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1190,7 +1516,7 @@ private fun AgendaNoteCard(
 }
 
 // ---------------------------------------------------------------------------
-// Mode 2: Day Timeline (00:00 - 24:00, pinch-to-zoom 32..120dp/hr, events + timed todos)
+// Mode 2: Day Timeline (00:00 - 24:00, HorizontalPager + pinch-to-zoom 32..120dp/hr)
 // ---------------------------------------------------------------------------
 
 @Composable
@@ -1208,26 +1534,39 @@ private fun DayTimelineContent(
     val s = CreaminiThemeTokens.strings
     val scrollState = rememberScrollState()
     val density = LocalDensity.current
-    val date = state.selectedDate
-    val isToday = date == LocalDate.now()
+    val zone = remember { ZoneId.systemDefault() }
+    val today = remember { LocalDate.now() }
     val hourDp = hourHeightDp.dp
     var isPinching by remember { mutableStateOf(false) }
 
-    val allDayEvents = remember(state.selectedDayEvents) {
-        state.selectedDayEvents.filter { it.event.isAllDay }
+    val anchorDay = remember { LocalDate.now() }
+    val targetPage = remember(state.selectedDate, anchorDay) {
+        (DAY_PAGER_CENTER + ChronoUnit.DAYS.between(anchorDay, state.selectedDate).toInt())
+            .coerceIn(0, DAY_PAGER_COUNT - 1)
     }
-    val timedEvents = remember(state.selectedDayEvents) {
-        state.selectedDayEvents.filter { !it.event.isAllDay }
-    }
-    val timedTodos = remember(state.selectedDayTodos, state.showTimedTodosOnTimeline) {
-        if (state.showTimedTodosOnTimeline) {
-            state.selectedDayTodos.filter { it.dueAtMillis != null && it.hasDueTime }
-        } else {
-            emptyList()
+    val dayPagerState = rememberPagerState(initialPage = targetPage) { DAY_PAGER_COUNT }
+
+    SyncPagerWithState(
+        pagerState = dayPagerState,
+        targetPage = targetPage,
+        onUserSettledPage = { settledPage ->
+            val settledDate = anchorDay.plusDays((settledPage - DAY_PAGER_CENTER).toLong())
+            onSelectDate(settledDate)
         }
+    )
+
+    val displayedDate = remember(dayPagerState.currentPage, anchorDay) {
+        anchorDay.plusDays((dayPagerState.currentPage - DAY_PAGER_CENTER).toLong())
     }
-    val laidOut = remember(timedEvents, timedTodos, date) {
-        layoutTimelineSlotsForDay(timedEvents, timedTodos, date, defaultTodoDurationMin = 35)
+
+    val allDayEvents = remember(
+        displayedDate,
+        state.eventsByDate,
+        state.allEvents,
+        state.precomputedStartDate,
+        state.precomputedEndDate
+    ) {
+        resolveOccurrencesForDate(state, displayedDate, zone).filter { it.event.isAllDay }
     }
 
     LaunchedEffect(Unit) {
@@ -1235,11 +1574,11 @@ private fun DayTimelineContent(
         scrollState.scrollTo(targetPx)
     }
 
-    val dayTitle = remember(date, s.isEn) {
+    val dayTitle = remember(displayedDate, s.isEn) {
         if (s.isEn) {
-            "${weekdayLabel(date.dayOfWeek, s)}, ${date.format(DateTimeFormatter.ofPattern("MMM d", Locale.ENGLISH))}"
+            "${weekdayLabel(displayedDate.dayOfWeek, s)}, ${displayedDate.format(DateTimeFormatter.ofPattern("MMM d", Locale.ENGLISH))}"
         } else {
-            "${date.monthValue}月${date.dayOfMonth}日 ${weekdayLabel(date.dayOfWeek, s)}"
+            "${displayedDate.monthValue}月${displayedDate.dayOfMonth}日 ${weekdayLabel(displayedDate.dayOfWeek, s)}"
         }
     }
 
@@ -1252,7 +1591,10 @@ private fun DayTimelineContent(
                     .padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = { onSelectDate(date.minusDays(1)) }, modifier = Modifier.size(34.dp)) {
+                IconButton(
+                    onClick = { onSelectDate(state.selectedDate.minusDays(1)) },
+                    modifier = Modifier.size(34.dp)
+                ) {
                     Icon(Icons.Default.ChevronLeft, contentDescription = s.tr("前一天", "Previous day"))
                 }
                 Text(
@@ -1262,7 +1604,10 @@ private fun DayTimelineContent(
                     textAlign = TextAlign.Center,
                     modifier = Modifier.weight(1f)
                 )
-                IconButton(onClick = { onSelectDate(date.plusDays(1)) }, modifier = Modifier.size(34.dp)) {
+                IconButton(
+                    onClick = { onSelectDate(state.selectedDate.plusDays(1)) },
+                    modifier = Modifier.size(34.dp)
+                ) {
                     Icon(Icons.Default.ChevronRight, contentDescription = s.tr("后一天", "Next day"))
                 }
             }
@@ -1303,7 +1648,7 @@ private fun DayTimelineContent(
 
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-        // Scrollable + Two-Finger Pinch-to-Zoom 24-hour grid
+        // Scrollable + Two-Finger Pinch-to-Zoom + 1:1 Finger-Tracking HorizontalPager 24-hour grid
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -1328,286 +1673,57 @@ private fun DayTimelineContent(
                         use24HourClock = state.use24HourClock
                     )
 
-                    BoxWithConstraints(
+                    HorizontalPager(
+                        state = dayPagerState,
+                        userScrollEnabled = !isPinching,
                         modifier = Modifier
                             .weight(1f)
                             .height(hourDp * 24)
-                    ) {
-                        val colWidth = maxWidth
-
-                        Column(modifier = Modifier.fillMaxSize()) {
-                            for (hour in 0 until 24) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(hourDp)
-                                        .clickable { onTapEmptySlot(date, hour) }
-                                ) {
-                                    HorizontalDivider(
-                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
-                                        modifier = Modifier.align(Alignment.TopStart)
-                                    )
-                                }
-                            }
+                    ) { page ->
+                        val pageDate = remember(page, anchorDay) {
+                            anchorDay.plusDays((page - DAY_PAGER_CENTER).toLong())
                         }
-
-                        laidOut.forEach { block ->
-                            when (val slot = block.item) {
-                                is TimelineSlotItem.EventSlot -> {
-                                    TimelineEventBlockView(
-                                        block = block,
-                                        occurrence = slot.occurrence,
-                                        hourHeightDp = hourDp,
-                                        columnWidth = colWidth,
-                                        use24HourClock = state.use24HourClock,
-                                        compact = false,
-                                        onClick = { onEditEvent(slot.occurrence.event) }
-                                    )
-                                }
-                                is TimelineSlotItem.TodoSlot -> {
-                                    TimelineTodoBlockView(
-                                        block = block,
-                                        todo = slot.todo,
-                                        hourHeightDp = hourDp,
-                                        columnWidth = colWidth,
-                                        use24HourClock = state.use24HourClock,
-                                        compact = false,
-                                        onToggle = { onToggleTodo(slot.todo) },
-                                        onClick = { onEditTodo(slot.todo) }
-                                    )
-                                }
-                            }
-                        }
-
-                        if (isToday) {
-                            CurrentTimeLineIndicator(hourHeightDp = hourDp)
-                        }
-                    }
-                }
-            }
-
-            TimelineZoomPill(
-                hourHeightDp = hourHeightDp,
-                visible = isPinching || abs(hourHeightDp - DEFAULT_HOUR_HEIGHT_DP) > 1.5f,
-                onReset = { onHourHeightChange(DEFAULT_HOUR_HEIGHT_DP) },
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 10.dp, end = 12.dp)
-            )
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Mode 3: Week Timeline (7 columns x 24 hours, pinch-to-zoom, events + timed todos)
-// ---------------------------------------------------------------------------
-
-@Composable
-private fun WeekTimelineContent(
-    state: CalendarUiState,
-    hourHeightDp: Float,
-    onHourHeightChange: (Float) -> Unit,
-    onSelectDate: (LocalDate) -> Unit,
-    onEditEvent: (CalendarEvent) -> Unit,
-    onToggleTodo: (TodoItem) -> Unit,
-    onEditTodo: (TodoItem) -> Unit,
-    onTapEmptySlot: (LocalDate, Int) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val s = CreaminiThemeTokens.strings
-    val hl = CreaminiThemeTokens.colors.activeHighlight
-    val scrollState = rememberScrollState()
-    val density = LocalDensity.current
-    val zone = remember { ZoneId.systemDefault() }
-    val hourDp = hourHeightDp.dp
-    var isPinching by remember { mutableStateOf(false) }
-
-    val weekDays = remember(state.selectedDate, state.weekStartsOnMonday) {
-        buildWeekContaining(state.selectedDate, state.weekStartsOnMonday)
-    }
-
-    val weekOccurrencesByDay = remember(weekDays, state.allEvents) {
-        val startMillis = weekDays.first().atStartOfDay(zone).toInstant().toEpochMilli()
-        val endMillis = weekDays.last().plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli() - 1
-        val map = weekDays.associateWith { mutableListOf<EventOccurrence>() }
-
-        for (ev in state.allEvents) {
-            val expanded = RecurrenceCalculator.expandOccurrencesInRange(
-                ev.startAtMillis,
-                ev.endAtMillis,
-                ev.recurrence,
-                startMillis,
-                endMillis,
-                zone
-            )
-            for ((st, en) in expanded) {
-                var d = Instant.ofEpochMilli(st).atZone(zone).toLocalDate()
-                val endLocal = Instant.ofEpochMilli((en - 1).coerceAtLeast(st)).atZone(zone).toLocalDate()
-                while (!d.isAfter(endLocal)) {
-                    map[d]?.add(EventOccurrence(ev, st, en))
-                    d = d.plusDays(1)
-                }
-            }
-        }
-        map.mapValues { (_, list) -> list.sortedBy { it.startMillis } }
-    }
-
-    val weekTimedTodosByDay = remember(weekDays, state.allTodos, state.showTimedTodosOnTimeline) {
-        if (!state.showTimedTodosOnTimeline) {
-            emptyMap()
-        } else {
-            val startMillis = weekDays.first().atStartOfDay(zone).toInstant().toEpochMilli()
-            val endMillis = weekDays.last().plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli() - 1
-            val map = weekDays.associateWith { mutableListOf<TodoItem>() }
-            for (todo in state.allTodos) {
-                val due = todo.dueAtMillis ?: continue
-                if (!todo.hasDueTime) continue
-                if (due in startMillis..endMillis) {
-                    val d = Instant.ofEpochMilli(due).atZone(zone).toLocalDate()
-                    map[d]?.add(todo)
-                }
-            }
-            map.mapValues { (_, list) -> list.sortedBy { it.dueAtMillis } }
-        }
-    }
-
-    LaunchedEffect(Unit) {
-        val targetPx = with(density) { (DEFAULT_HOUR_HEIGHT_DP.dp * 7.5f).roundToPx() }
-        scrollState.scrollTo(targetPx)
-    }
-
-    Column(modifier = modifier.fillMaxSize()) {
-        // Week 7-day header strip
-        Surface(color = MaterialTheme.colorScheme.surface) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    modifier = Modifier.width(TIME_GUTTER_WIDTH_DP),
-                    horizontalArrangement = Arrangement.Center
-                ) {
-                    IconButton(
-                        onClick = { onSelectDate(state.selectedDate.minusWeeks(1)) },
-                        modifier = Modifier.size(24.dp)
-                    ) {
-                        Icon(
-                            Icons.Default.ChevronLeft,
-                            contentDescription = s.tr("上一周", "Previous week"),
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = { onSelectDate(state.selectedDate.plusWeeks(1)) },
-                        modifier = Modifier.size(24.dp)
-                    ) {
-                        Icon(
-                            Icons.Default.ChevronRight,
-                            contentDescription = s.tr("下一周", "Next week"),
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-                weekDays.forEach { d ->
-                    val isSel = d == state.selectedDate
-                    val isToday = d == LocalDate.now()
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(
-                                when {
-                                    isSel -> MaterialTheme.colorScheme.primary
-                                    isToday -> hl.softBg
-                                    else -> Color.Transparent
-                                }
-                            )
-                            .clickable { onSelectDate(d) }
-                            .padding(vertical = 4.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Text(
-                            text = shortWeekdayLabel(d.dayOfWeek, s),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = when {
-                                isSel -> MaterialTheme.colorScheme.onPrimary
-                                isToday -> hl.ink
-                                else -> MaterialTheme.colorScheme.onSurfaceVariant
-                            }
-                        )
-                        Text(
-                            text = d.dayOfMonth.toString(),
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = when {
-                                isSel -> MaterialTheme.colorScheme.onPrimary
-                                isToday -> hl.ink
-                                else -> MaterialTheme.colorScheme.onSurface
-                            }
-                        )
-                    }
-                }
-            }
-        }
-
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-        // Scrollable + Two-Finger Pinch-to-Zoom 7-column 24-hour grid
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .twoFingerPinchZoom(
-                    currentValue = hourHeightDp,
-                    minValue = MIN_HOUR_HEIGHT_DP,
-                    maxValue = MAX_HOUR_HEIGHT_DP,
-                    onValueChange = onHourHeightChange,
-                    onPinchingChange = { isPinching = it }
-                )
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .verticalScroll(scrollState)
-                    .padding(bottom = 80.dp)
-            ) {
-                Row(modifier = Modifier.fillMaxWidth()) {
-                    TimelineHourGutter(
-                        hourHeightDp = hourDp,
-                        use24HourClock = state.use24HourClock
-                    )
-
-                    weekDays.forEach { day ->
-                        val dayTimed = remember(weekOccurrencesByDay[day]) {
-                            weekOccurrencesByDay[day].orEmpty().filter { !it.event.isAllDay }
-                        }
-                        val dayTodos = weekTimedTodosByDay[day].orEmpty()
-                        val laidOut = remember(dayTimed, dayTodos, day) {
-                            layoutTimelineSlotsForDay(dayTimed, dayTodos, day, defaultTodoDurationMin = 40)
-                        }
-
-                        BoxWithConstraints(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(hourDp * 24)
-                                .border(
-                                    width = 0.5.dp,
-                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
-                                )
+                        val pageTimedEvents = remember(
+                            pageDate,
+                            state.eventsByDate,
+                            state.allEvents,
+                            state.precomputedStartDate,
+                            state.precomputedEndDate
                         ) {
+                            resolveOccurrencesForDate(state, pageDate, zone).filter { !it.event.isAllDay }
+                        }
+                        val pageTimedTodos = remember(
+                            pageDate,
+                            state.monthTodoMarkers,
+                            state.allTodos,
+                            state.showTimedTodosOnTimeline,
+                            state.precomputedStartDate,
+                            state.precomputedEndDate
+                        ) {
+                            resolveTimedTodosForDate(state, pageDate, zone)
+                        }
+                        val laidOut = remember(pageTimedEvents, pageTimedTodos, pageDate) {
+                            layoutTimelineSlotsForDay(
+                                pageTimedEvents,
+                                pageTimedTodos,
+                                pageDate,
+                                defaultTodoDurationMin = 35
+                            )
+                        }
+
+                        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                             val colWidth = maxWidth
+
                             Column(modifier = Modifier.fillMaxSize()) {
                                 for (hour in 0 until 24) {
                                     Box(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .height(hourDp)
-                                            .clickable { onTapEmptySlot(day, hour) }
+                                            .clickable { onTapEmptySlot(pageDate, hour) }
                                     ) {
                                         HorizontalDivider(
-                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
                                             modifier = Modifier.align(Alignment.TopStart)
                                         )
                                     }
@@ -1623,7 +1739,7 @@ private fun WeekTimelineContent(
                                             hourHeightDp = hourDp,
                                             columnWidth = colWidth,
                                             use24HourClock = state.use24HourClock,
-                                            compact = true,
+                                            compact = false,
                                             onClick = { onEditEvent(slot.occurrence.event) }
                                         )
                                     }
@@ -1634,7 +1750,7 @@ private fun WeekTimelineContent(
                                             hourHeightDp = hourDp,
                                             columnWidth = colWidth,
                                             use24HourClock = state.use24HourClock,
-                                            compact = true,
+                                            compact = false,
                                             onToggle = { onToggleTodo(slot.todo) },
                                             onClick = { onEditTodo(slot.todo) }
                                         )
@@ -1642,7 +1758,7 @@ private fun WeekTimelineContent(
                                 }
                             }
 
-                            if (day == LocalDate.now()) {
+                            if (pageDate == today) {
                                 CurrentTimeLineIndicator(hourHeightDp = hourDp)
                             }
                         }
@@ -1662,9 +1778,345 @@ private fun WeekTimelineContent(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Mode 3: Week Timeline (7 columns x 24 hours, HorizontalPager + pinch-to-zoom)
+// ---------------------------------------------------------------------------
+
+@Composable
+private fun WeekTimelineContent(
+    state: CalendarUiState,
+    hourHeightDp: Float,
+    onHourHeightChange: (Float) -> Unit,
+    onSelectDate: (LocalDate) -> Unit,
+    onEditEvent: (CalendarEvent) -> Unit,
+    onToggleTodo: (TodoItem) -> Unit,
+    onEditTodo: (TodoItem) -> Unit,
+    onTapEmptySlot: (LocalDate, Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val s = CreaminiThemeTokens.strings
+    val hl = CreaminiThemeTokens.colors.activeHighlight
+    val scrollState = rememberScrollState()
+    val density = LocalDensity.current
+    val zone = remember { ZoneId.systemDefault() }
+    val today = remember { LocalDate.now() }
+    val hourDp = hourHeightDp.dp
+    var isPinching by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        val targetPx = with(density) { (DEFAULT_HOUR_HEIGHT_DP.dp * 7.5f).roundToPx() }
+        scrollState.scrollTo(targetPx)
+    }
+
+    key(state.weekStartsOnMonday) {
+        val anchorWeekStart = remember(state.weekStartsOnMonday) {
+            startOfWeek(today, state.weekStartsOnMonday)
+        }
+        val targetPage = remember(state.selectedDate, anchorWeekStart, state.weekStartsOnMonday) {
+            val selectedWeekStart = startOfWeek(state.selectedDate, state.weekStartsOnMonday)
+            (WEEK_PAGER_CENTER + ChronoUnit.WEEKS.between(anchorWeekStart, selectedWeekStart).toInt())
+                .coerceIn(0, WEEK_PAGER_COUNT - 1)
+        }
+        val weekPagerState = rememberPagerState(initialPage = targetPage) { WEEK_PAGER_COUNT }
+        val latestSelectedDate by rememberUpdatedState(state.selectedDate)
+
+        SyncPagerWithState(
+            pagerState = weekPagerState,
+            targetPage = targetPage,
+            onUserSettledPage = { settledPage ->
+                val settledWeekStart = anchorWeekStart.plusWeeks((settledPage - WEEK_PAGER_CENTER).toLong())
+                val settledWeekEnd = settledWeekStart.plusDays(6)
+                if (latestSelectedDate.isBefore(settledWeekStart) || latestSelectedDate.isAfter(settledWeekEnd)) {
+                    val offset = dayOffsetInWeek(latestSelectedDate, state.weekStartsOnMonday)
+                    onSelectDate(settledWeekStart.plusDays(offset.toLong()))
+                }
+            }
+        )
+
+        val displayedWeekDays = remember(weekPagerState.currentPage, anchorWeekStart) {
+            val weekStart = anchorWeekStart.plusWeeks((weekPagerState.currentPage - WEEK_PAGER_CENTER).toLong())
+            List(7) { weekStart.plusDays(it.toLong()) }
+        }
+
+        Column(modifier = modifier.fillMaxSize()) {
+            // Week 7-day header strip
+            Surface(color = MaterialTheme.colorScheme.surface) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.width(TIME_GUTTER_WIDTH_DP),
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        IconButton(
+                            onClick = { onSelectDate(state.selectedDate.minusWeeks(1)) },
+                            modifier = Modifier.size(24.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.ChevronLeft,
+                                contentDescription = s.tr("上一周", "Previous week"),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = { onSelectDate(state.selectedDate.plusWeeks(1)) },
+                            modifier = Modifier.size(24.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.ChevronRight,
+                                contentDescription = s.tr("下一周", "Next week"),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    displayedWeekDays.forEach { d ->
+                        val isSel = d == state.selectedDate
+                        val isToday = d == today
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    when {
+                                        isSel -> MaterialTheme.colorScheme.primary
+                                        isToday -> hl.softBg
+                                        else -> Color.Transparent
+                                    }
+                                )
+                                .clickable { onSelectDate(d) }
+                                .padding(vertical = 4.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = shortWeekdayLabel(d.dayOfWeek, s),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = when {
+                                    isSel -> MaterialTheme.colorScheme.onPrimary
+                                    isToday -> hl.ink
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                            Text(
+                                text = d.dayOfMonth.toString(),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = when {
+                                    isSel -> MaterialTheme.colorScheme.onPrimary
+                                    isToday -> hl.ink
+                                    else -> MaterialTheme.colorScheme.onSurface
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            // Scrollable + Two-Finger Pinch-to-Zoom + 1:1 Finger-Tracking HorizontalPager 7-column 24-hour grid
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .twoFingerPinchZoom(
+                        currentValue = hourHeightDp,
+                        minValue = MIN_HOUR_HEIGHT_DP,
+                        maxValue = MAX_HOUR_HEIGHT_DP,
+                        onValueChange = onHourHeightChange,
+                        onPinchingChange = { isPinching = it }
+                    )
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(scrollState)
+                        .padding(bottom = 80.dp)
+                ) {
+                    Row(modifier = Modifier.fillMaxWidth()) {
+                        TimelineHourGutter(
+                            hourHeightDp = hourDp,
+                            use24HourClock = state.use24HourClock
+                        )
+
+                        HorizontalPager(
+                            state = weekPagerState,
+                            userScrollEnabled = !isPinching,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(hourDp * 24)
+                        ) { page ->
+                            val pageWeekStart = remember(page, anchorWeekStart) {
+                                anchorWeekStart.plusWeeks((page - WEEK_PAGER_CENTER).toLong())
+                            }
+                            val pageWeekDays = remember(pageWeekStart) {
+                                List(7) { pageWeekStart.plusDays(it.toLong()) }
+                            }
+
+                            Row(modifier = Modifier.fillMaxSize()) {
+                                pageWeekDays.forEach { day ->
+                                    val dayTimed = remember(
+                                        day,
+                                        state.eventsByDate,
+                                        state.allEvents,
+                                        state.precomputedStartDate,
+                                        state.precomputedEndDate
+                                    ) {
+                                        resolveOccurrencesForDate(state, day, zone).filter { !it.event.isAllDay }
+                                    }
+                                    val dayTodos = remember(
+                                        day,
+                                        state.monthTodoMarkers,
+                                        state.allTodos,
+                                        state.showTimedTodosOnTimeline,
+                                        state.precomputedStartDate,
+                                        state.precomputedEndDate
+                                    ) {
+                                        resolveTimedTodosForDate(state, day, zone)
+                                    }
+                                    val laidOut = remember(dayTimed, dayTodos, day) {
+                                        layoutTimelineSlotsForDay(
+                                            dayTimed,
+                                            dayTodos,
+                                            day,
+                                            defaultTodoDurationMin = 40
+                                        )
+                                    }
+
+                                    BoxWithConstraints(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxHeight()
+                                            .border(
+                                                width = 0.5.dp,
+                                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+                                            )
+                                    ) {
+                                        val colWidth = maxWidth
+
+                                        Column(modifier = Modifier.fillMaxSize()) {
+                                            for (hour in 0 until 24) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .height(hourDp)
+                                                        .clickable { onTapEmptySlot(day, hour) }
+                                                ) {
+                                                    HorizontalDivider(
+                                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                                                        modifier = Modifier.align(Alignment.TopStart)
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        laidOut.forEach { block ->
+                                            when (val slot = block.item) {
+                                                is TimelineSlotItem.EventSlot -> {
+                                                    TimelineEventBlockView(
+                                                        block = block,
+                                                        occurrence = slot.occurrence,
+                                                        hourHeightDp = hourDp,
+                                                        columnWidth = colWidth,
+                                                        use24HourClock = state.use24HourClock,
+                                                        compact = true,
+                                                        onClick = { onEditEvent(slot.occurrence.event) }
+                                                    )
+                                                }
+                                                is TimelineSlotItem.TodoSlot -> {
+                                                    TimelineTodoBlockView(
+                                                        block = block,
+                                                        todo = slot.todo,
+                                                        hourHeightDp = hourDp,
+                                                        columnWidth = colWidth,
+                                                        use24HourClock = state.use24HourClock,
+                                                        compact = true,
+                                                        onToggle = { onToggleTodo(slot.todo) },
+                                                        onClick = { onEditTodo(slot.todo) }
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        if (day == today) {
+                                            CurrentTimeLineIndicator(hourHeightDp = hourDp)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                TimelineZoomPill(
+                    hourHeightDp = hourHeightDp,
+                    visible = isPinching || abs(hourHeightDp - DEFAULT_HOUR_HEIGHT_DP) > 1.5f,
+                    onReset = { onHourHeightChange(DEFAULT_HOUR_HEIGHT_DP) },
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 10.dp, end = 12.dp)
+                )
+            }
+        }
+    }
+}
+
 /**
- * Two-finger pinch-to-zoom modifier that ONLY consumes pointer events when 2+ pointers are pressed,
- * leaving single-finger [verticalScroll] and child click targets 100% untouched.
+ * Resolves all event occurrences intersecting [date], hitting the precomputed +/- 1 month map in O(1)
+ * and falling back to on-demand expansion only if a fast multi-month fling exceeds the window.
+ */
+private fun resolveOccurrencesForDate(
+    state: CalendarUiState,
+    date: LocalDate,
+    zone: ZoneId
+): List<EventOccurrence> {
+    if (!date.isBefore(state.precomputedStartDate) && !date.isAfter(state.precomputedEndDate)) {
+        return state.eventsByDate[date].orEmpty()
+    }
+    val dayStart = date.atStartOfDay(zone).toInstant().toEpochMilli()
+    val dayEnd = date.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli() - 1
+    val result = mutableListOf<EventOccurrence>()
+    for (ev in state.allEvents) {
+        val expanded = RecurrenceCalculator.expandOccurrencesInRange(
+            ev.startAtMillis,
+            ev.endAtMillis,
+            ev.recurrence,
+            dayStart,
+            dayEnd,
+            zone
+        )
+        for ((s, e) in expanded) {
+            if (s <= dayEnd && e >= dayStart) {
+                result.add(EventOccurrence(ev, s, e))
+            }
+        }
+    }
+    return result.sortedBy { it.startMillis }
+}
+
+private fun resolveTimedTodosForDate(
+    state: CalendarUiState,
+    date: LocalDate,
+    zone: ZoneId
+): List<TodoItem> {
+    if (!state.showTimedTodosOnTimeline) return emptyList()
+    if (!date.isBefore(state.precomputedStartDate) && !date.isAfter(state.precomputedEndDate)) {
+        return state.monthTodoMarkers[date].orEmpty().filter { it.dueAtMillis != null && it.hasDueTime }
+    }
+    val dayStart = date.atStartOfDay(zone).toInstant().toEpochMilli()
+    val dayEnd = date.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli() - 1
+    return state.allTodos.filter { todo ->
+        val due = todo.dueAtMillis ?: return@filter false
+        todo.hasDueTime && due in dayStart..dayEnd
+    }.sortedBy { it.dueAtMillis }
+}
+
+/**
+ * Two-finger pinch-to-zoom modifier that inspects [PointerEventPass.Initial] and ONLY consumes
+ * pointer events when 2+ pointers are pressed, leaving single-finger [verticalScroll],
+ * [HorizontalPager] swipes, and child click targets 100% untouched.
  */
 @Composable
 private fun Modifier.twoFingerPinchZoom(
@@ -1679,10 +2131,10 @@ private fun Modifier.twoFingerPinchZoom(
     val latestOnPinch by rememberUpdatedState(onPinchingChange)
     return this.pointerInput(minValue, maxValue) {
         awaitEachGesture {
-            awaitFirstDown(requireUnconsumed = false)
+            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
             var pinching = false
             do {
-                val event = awaitPointerEvent()
+                val event = awaitPointerEvent(pass = PointerEventPass.Initial)
                 val pressedCount = event.changes.count { it.pressed }
                 if (pressedCount >= 2) {
                     if (!pinching) {
@@ -2868,31 +3320,20 @@ private fun TimeStepperRow(
 // Date & Time Utilities
 // ---------------------------------------------------------------------------
 
+private fun dayOffsetInWeek(date: LocalDate, weekStartsOnMonday: Boolean): Int =
+    if (weekStartsOnMonday) date.dayOfWeek.value - 1 else date.dayOfWeek.value % 7
+
+private fun startOfWeek(date: LocalDate, weekStartsOnMonday: Boolean): LocalDate =
+    date.minusDays(dayOffsetInWeek(date, weekStartsOnMonday).toLong())
+
 private fun buildMonthWeeks(month: YearMonth, weekStartsOnMonday: Boolean): List<List<LocalDate>> {
     val firstDay = month.atDay(1)
-    val firstColOffset = if (weekStartsOnMonday) {
-        firstDay.dayOfWeek.value - 1
-    } else {
-        firstDay.dayOfWeek.value % 7
-    }
+    val firstColOffset = dayOffsetInWeek(firstDay, weekStartsOnMonday)
     val gridStart = firstDay.minusDays(firstColOffset.toLong())
-    val lastDay = month.atEndOfMonth()
-    val totalDaysNeeded = firstColOffset + lastDay.dayOfMonth
-    val weekCount = ((totalDaysNeeded + 6) / 7).coerceAtLeast(5)
 
-    return List(weekCount) { w ->
+    return List(6) { w ->
         List(7) { d -> gridStart.plusDays((w * 7 + d).toLong()) }
     }
-}
-
-private fun buildWeekContaining(date: LocalDate, weekStartsOnMonday: Boolean): List<LocalDate> {
-    val offset = if (weekStartsOnMonday) {
-        date.dayOfWeek.value - 1
-    } else {
-        date.dayOfWeek.value % 7
-    }
-    val start = date.minusDays(offset.toLong())
-    return List(7) { start.plusDays(it.toLong()) }
 }
 
 private fun formatTimeMillis(millis: Long, use24HourClock: Boolean): String {

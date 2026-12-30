@@ -11,6 +11,9 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
@@ -31,6 +34,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -40,6 +44,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.FileOpen
@@ -80,6 +85,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -89,8 +95,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -112,6 +121,9 @@ import com.creamini.core.designsystem.components.CreaminiConfirmDialog
 import com.creamini.core.designsystem.components.HighlightColorPickerRow
 import com.creamini.core.designsystem.components.HighlightedTextBadge
 import com.creamini.core.designsystem.theme.CreaminiThemeTokens
+import com.creamini.core.designsystem.theme.MARKDOWN_HEADING_COLOR_PRESETS
+import com.creamini.core.designsystem.theme.normalizeHexColor
+import com.creamini.core.designsystem.theme.resolveMarkdownHeadingColors
 import com.creamini.core.designsystem.i18n.CreaminiStrings
 import com.creamini.core.model.AppLanguage
 import com.creamini.core.model.AppPreferences
@@ -209,12 +221,16 @@ fun SettingsScreen(
                 .padding(innerPadding)
                 .fillMaxSize(),
             transitionSpec = {
+                val slideSpec = spring<androidx.compose.ui.unit.IntOffset>(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessMediumLow
+                )
                 if (targetState.ordinal > initialState.ordinal) {
-                    (slideInHorizontally { it / 4 } + fadeIn()) togetherWith
-                        (slideOutHorizontally { -it / 4 } + fadeOut())
+                    (slideInHorizontally(animationSpec = slideSpec) { it / 3 } + fadeIn(animationSpec = tween(240))) togetherWith
+                        (slideOutHorizontally(animationSpec = slideSpec) { -it / 4 } + fadeOut(animationSpec = tween(200)))
                 } else {
-                    (slideInHorizontally { -it / 4 } + fadeIn()) togetherWith
-                        (slideOutHorizontally { it / 4 } + fadeOut())
+                    (slideInHorizontally(animationSpec = slideSpec) { -it / 3 } + fadeIn(animationSpec = tween(240))) togetherWith
+                        (slideOutHorizontally(animationSpec = slideSpec) { it / 4 } + fadeOut(animationSpec = tween(200)))
                 }
             },
             label = "settingsSectionTransition"
@@ -365,16 +381,16 @@ private fun SettingsHubPage(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "Creamini v0.1.1",
+                            text = "Creamini v${com.creamini.app.BuildConfig.VERSION_NAME}",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurface
                         )
-                        HighlightedTextBadge(text = "v0.1.1")
+                        HighlightedTextBadge(text = "v${com.creamini.app.BuildConfig.VERSION_NAME}")
                     }
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = s.tr("版本与更新说明 · 点击查看 v0.1.1 新特性", "Version & What's New · Tap to view release notes"),
+                        text = s.tr("版本与更新说明 · 点击查看新特性", "Version & What's New · Tap to view release notes"),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -466,10 +482,10 @@ private fun AppearancePage(
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     MiniThemeCard(
                         label = s.themeName(ThemeMode.CREAM),
-                        bg = Color(0xFFFDF6DF),
-                        surface = Color(0xFFFFFBEF),
-                        accent = Color(0xFFB8791E),
-                        text = Color(0xFF3A2E21),
+                        bg = Color(0xFFFAF6F0),
+                        surface = Color(0xFFFFFEFA),
+                        accent = Color(0xFFBF7E45),
+                        text = Color(0xFF2E2620),
                         selected = prefs.themeMode == ThemeMode.CREAM,
                         onClick = { viewModel.updatePrefs { it.copy(themeMode = ThemeMode.CREAM) } },
                         modifier = Modifier.weight(1f)
@@ -486,9 +502,9 @@ private fun AppearancePage(
                     )
                     MiniThemeCard(
                         label = s.themeName(ThemeMode.DARK),
-                        bg = Color(0xFF121214),
-                        surface = Color(0xFF1C1C1F),
-                        accent = Color(0xFFD9A75A),
+                        bg = Color(0xFF131316),
+                        surface = Color(0xFF1C1C21),
+                        accent = Color(0xFFDFB16B),
                         text = Color(0xFFECEEF2),
                         selected = prefs.themeMode == ThemeMode.DARK,
                         onClick = { viewModel.updatePrefs { it.copy(themeMode = ThemeMode.DARK) } },
@@ -594,10 +610,7 @@ private fun AppearancePage(
                         text = s.tr("“每一个认真记下的瞬间，都是生活发光的证据。”", "\"Every moment written down with care is proof that life glows.\""),
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Medium,
-                        color = hl.ink,
-                        modifier = Modifier
-                            .background(hl.softBg, RoundedCornerShape(6.dp))
-                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                        color = hl.quoteInk
                     )
                 }
             }
@@ -837,8 +850,8 @@ private fun FollowSystemCard(selected: Boolean, onClick: () -> Unit) {
                 .height(30.dp)
                 .clip(RoundedCornerShape(8.dp))
         ) {
-            Box(modifier = Modifier.weight(1f).height(30.dp).background(Color(0xFFFDF6DF)))
-            Box(modifier = Modifier.weight(1f).height(30.dp).background(Color(0xFF121214)))
+            Box(modifier = Modifier.weight(1f).height(30.dp).background(Color(0xFFFAF6F0)))
+            Box(modifier = Modifier.weight(1f).height(30.dp).background(Color(0xFF131316)))
         }
         Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
@@ -856,14 +869,20 @@ private fun FollowSystemCard(selected: Boolean, onClick: () -> Unit) {
 // Level 2 — MARKDOWN
 // ===========================================================================
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MarkdownPage(
     viewModel: SettingsViewModel,
     prefs: AppPreferences
 ) {
     val s = CreaminiThemeTokens.strings
-    val hl = CreaminiThemeTokens.colors.activeHighlight
+    val extColors = CreaminiThemeTokens.colors
+    val hl = extColors.activeHighlight
     val md = prefs.markdownSettings
+    var scaleSlider by remember { mutableFloatStateOf(md.codeFontScale) }
+    LaunchedEffect(md.codeFontScale) { scaleSlider = md.codeFontScale }
+
+    var selectedHeadingLevel by rememberSaveable { mutableIntStateOf(1) }
 
     fun updateMd(transform: (com.creamini.core.model.MarkdownRenderSettings) -> com.creamini.core.model.MarkdownRenderSettings) {
         viewModel.updatePrefs { it.copy(markdownSettings = transform(it.markdownSettings)) }
@@ -873,7 +892,7 @@ private fun MarkdownPage(
         SettingsGroupCard {
             SwitchRow(
                 title = s.tr("引号内高亮", "Highlight Quoted Text"),
-                subtitle = s.tr("自动将正文中的中文引号「“…”」内容以高亮色标出", "Highlight text enclosed in quotes inside notes and AI replies"),
+                subtitle = s.tr("将引号「“…”」中的文字直接染成所选高亮色（纯文字着色，无气泡底框）", "Colors text inside quotes in your highlight ink (text-only, no background box)"),
                 checked = md.highlightQuotedText,
                 onCheckedChange = { checked -> updateMd { it.copy(highlightQuotedText = checked) } }
             )
@@ -891,24 +910,16 @@ private fun MarkdownPage(
                         ) {
                             Column(modifier = Modifier.padding(12.dp)) {
                                 Text(
-                                    text = s.tr("写作小记", "Writing note"),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Spacer(Modifier.height(6.dp))
-                                Text(
-                                    text = s.tr("记录者常说：", "As writers say: ") + "“",
+                                    text = s.tr("记录者常说：", "As writers say: "),
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
+                                Spacer(Modifier.height(4.dp))
                                 Text(
-                                    text = "重要的灵感总在不经意间闪现",
+                                    text = "“重要的灵感总在不经意间闪现”",
                                     style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = hl.ink,
-                                    modifier = Modifier
-                                        .background(hl.softBg, RoundedCornerShape(6.dp))
-                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    fontWeight = FontWeight.Medium,
+                                    color = hl.quoteInk
                                 )
                             }
                         }
@@ -951,8 +962,429 @@ private fun MarkdownPage(
                 checked = md.defaultFoldThinking,
                 onCheckedChange = { checked -> updateMd { it.copy(defaultFoldThinking = checked) } }
             )
+            HairlineDivider()
+            SwitchRow(
+                title = s.tr("将引用块 > 识别为 AI 思考过程", "Treat Blockquotes (>) as AI Thinking"),
+                subtitle = s.tr(
+                    "自动将行首 > 开头的整段内容折叠为思考卡片（适配 Kimi、DeepSeek 等导出格式）",
+                    "Auto-fold leading > blockquote paragraphs as collapsible thinking cards (Kimi, DeepSeek exports)"
+                ),
+                checked = md.treatBlockquoteAsThinking,
+                onCheckedChange = { checked -> updateMd { it.copy(treatBlockquoteAsThinking = checked) } }
+            )
+            HairlineDivider()
+
+            // Code Block Font Scale
+            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = s.tr("代码块字号缩放", "Code Block Font Scale"),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    HighlightedTextBadge(text = "${(scaleSlider * 100).roundToInt()}%")
+                    Spacer(Modifier.width(4.dp))
+                    TextButton(
+                        onClick = {
+                            viewModel.updatePrefs {
+                                it.copy(markdownSettings = it.markdownSettings.copy(codeFontScale = 1.0f))
+                            }
+                        },
+                        enabled = prefs.markdownSettings.codeFontScale != 1.0f
+                    ) {
+                        Text(s.tr("重置 100%", "Reset 100%"), style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+                Text(
+                    text = s.tr("可调范围 65% – 185%，与代码块内双指捏合缩放实时同步", "65%–185% range, synced live with two-finger pinch zoom in code blocks"),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(4.dp))
+                Slider(
+                    value = scaleSlider.coerceIn(0.65f, 1.85f),
+                    onValueChange = { scaleSlider = it },
+                    valueRange = 0.65f..1.85f,
+                    steps = 23,
+                    onValueChangeFinished = {
+                        val snapped = ((scaleSlider * 20f).roundToInt() / 20f).coerceIn(0.65f, 1.85f)
+                        scaleSlider = snapped
+                        viewModel.updatePrefs {
+                            it.copy(markdownSettings = it.markdownSettings.copy(codeFontScale = snapped))
+                        }
+                    }
+                )
+            }
         }
+
+        SubPageSpacer()
+
+        Text(
+            text = s.tr("多级标题分色强调", "Colored Markdown Headings"),
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(bottom = 8.dp, start = 4.dp)
+        )
+        SettingsGroupCard {
+            SwitchRow(
+                title = s.tr("多级标题分色强调", "Multi-Level Heading Colors"),
+                subtitle = s.tr(
+                    "为 H1–H6 不同级别标题分别上色，层次一目了然",
+                    "Give H1–H6 headings distinct accent colors for clear hierarchy"
+                ),
+                checked = md.coloredHeadings,
+                onCheckedChange = { checked -> updateMd { it.copy(coloredHeadings = checked) } }
+            )
+
+            if (md.coloredHeadings) {
+                val resolvedTheme = extColors.resolvedTheme
+                val resolvedHeadingHexMap = remember(resolvedTheme, md.headingColors) {
+                    resolveMarkdownHeadingColors(
+                        resolved = resolvedTheme,
+                        coloredHeadings = true,
+                        customHeadingColors = md.headingColors
+                    )
+                }
+                val fallbackInk = MaterialTheme.colorScheme.onSurface
+                val activeLevel = selectedHeadingLevel.coerceIn(1, 6)
+                val currentHex = resolvedHeadingHexMap.getValue(activeLevel)
+                val currentColor = parseComposeColorOrFallback(currentHex, fallbackInk)
+                val isLevelCustomized = normalizeHexColor(md.headingColors[activeLevel]) != null
+                var hexInput by remember(activeLevel, currentHex) { mutableStateOf(currentHex) }
+                val normalizedInput = normalizeHexColor(hexInput)
+                val isHexInputInvalid = hexInput.isNotBlank() && normalizedInput == null
+
+                HairlineDivider()
+
+                // Live H1–H6 Hierarchy Preview Card
+                Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+                    Text(
+                        text = s.tr("层级实时预览（点击可快速选中对应级别）", "Live Hierarchy Preview (tap a level to customize)"),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    val previewLabels = listOf(
+                        1 to Triple(s.tr("H1 一级标题", "H1 Heading Level 1"), 19.sp, FontWeight.Bold),
+                        2 to Triple(s.tr("H2 二级标题", "H2 Heading Level 2"), 17.sp, FontWeight.Bold),
+                        3 to Triple(s.tr("H3 三级标题", "H3 Heading Level 3"), 15.5.sp, FontWeight.SemiBold),
+                        4 to Triple(s.tr("H4 四级标题", "H4 Heading Level 4"), 14.5.sp, FontWeight.SemiBold),
+                        5 to Triple(s.tr("H5 五级标题", "H5 Heading Level 5"), 13.5.sp, FontWeight.SemiBold),
+                        6 to Triple(s.tr("H6 六级标题", "H6 Heading Level 6"), 12.5.sp, FontWeight.Medium)
+                    )
+                    val previewShape = RoundedCornerShape(14.dp)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(previewShape)
+                            .background(MaterialTheme.colorScheme.surfaceContainer)
+                            .border(0.75.dp, MaterialTheme.colorScheme.outlineVariant, previewShape)
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        previewLabels.forEach { (level, spec) ->
+                            val (labelText, fontSizeSp, weight) = spec
+                            val levelHex = resolvedHeadingHexMap.getValue(level)
+                            val levelColor = parseComposeColorOrFallback(levelHex, fallbackInk)
+                            val isSelected = level == activeLevel
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(
+                                        if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                                        else Color.Transparent
+                                    )
+                                    .clickable { selectedHeadingLevel = level }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (level == 2) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(3.dp)
+                                            .height(16.dp)
+                                            .clip(CircleShape)
+                                            .background(levelColor.copy(alpha = 0.72f))
+                                    )
+                                    Spacer(Modifier.width(7.dp))
+                                }
+                                Text(
+                                    text = labelText,
+                                    color = levelColor,
+                                    fontSize = fontSizeSp,
+                                    fontWeight = weight,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = levelHex,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                HairlineDivider()
+
+                // Interactive H1–H6 Customizer
+                Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = s.tr("自定义各级标题颜色", "Customize Heading Colors"),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = { updateMd { it.copy(headingColors = emptyMap()) } },
+                            enabled = md.headingColors.isNotEmpty(),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = s.tr("全部恢复默认", "Reset All"),
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(6.dp))
+
+                    // 6 tactile level selector chips (H1..H6)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        (1..6).forEach { level ->
+                            val isSelected = level == activeLevel
+                            val dotColor = parseComposeColorOrFallback(
+                                resolvedHeadingHexMap.getValue(level),
+                                fallbackInk
+                            )
+                            val chipShape = RoundedCornerShape(10.dp)
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(36.dp)
+                                    .clip(chipShape)
+                                    .background(
+                                        if (isSelected) MaterialTheme.colorScheme.primaryContainer
+                                        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                                    )
+                                    .border(
+                                        width = if (isSelected) 1.5.dp else 0.75.dp,
+                                        color = if (isSelected) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.outlineVariant,
+                                        shape = chipShape
+                                    )
+                                    .clickable { selectedHeadingLevel = level },
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(dotColor)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = "H$level",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer
+                                    else MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+
+                    // Selected level status row
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 36.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(20.dp)
+                                .clip(CircleShape)
+                                .background(currentColor)
+                                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "H$activeLevel",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = currentHex,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(
+                                    if (isLevelCustomized) MaterialTheme.colorScheme.primaryContainer
+                                    else MaterialTheme.colorScheme.surfaceVariant
+                                )
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = if (isLevelCustomized) s.tr("自定义", "Custom") else s.tr("默认", "Default"),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isLevelCustomized) MaterialTheme.colorScheme.onPrimaryContainer
+                                else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(Modifier.weight(1f))
+                        if (isLevelCustomized) {
+                            TextButton(
+                                onClick = {
+                                    updateMd { it.copy(headingColors = it.headingColors - activeLevel) }
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = s.tr("恢复默认", "Reset"),
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+
+                    // 12 curated heading color swatches in a crisp 2-row FlowRow
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        maxItemsInEachRow = 6,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        MARKDOWN_HEADING_COLOR_PRESETS.forEach { preset ->
+                            val swatchColor = parseComposeColorOrFallback(preset.hex, fallbackInk)
+                            val isActiveMatch = preset.hex.equals(currentHex, ignoreCase = true)
+                            val checkTint = if (swatchColor.luminance() > 0.45f) Color(0xFF2B241B) else Color.White
+                            val presetDesc = if (s.isEn) preset.labelEn else preset.labelZh
+                            Box(
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .clip(CircleShape)
+                                    .then(
+                                        if (isActiveMatch) {
+                                            Modifier.border(1.75.dp, MaterialTheme.colorScheme.primary, CircleShape)
+                                        } else {
+                                            Modifier.border(0.75.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape)
+                                        }
+                                    )
+                                    .padding(if (isActiveMatch) 2.5.dp else 1.dp)
+                                    .clip(CircleShape)
+                                    .background(swatchColor)
+                                    .clickable {
+                                        updateMd { it.copy(headingColors = it.headingColors + (activeLevel to preset.hex)) }
+                                    }
+                                    .semantics { contentDescription = presetDesc },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (isActiveMatch) {
+                                    Icon(
+                                        imageVector = Icons.Default.Check,
+                                        contentDescription = null,
+                                        tint = checkTint,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+
+                    // Custom hex input row (#RRGGBB)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val previewInputColor = normalizedInput?.let {
+                            parseComposeColorOrFallback(it, fallbackInk)
+                        } ?: MaterialTheme.colorScheme.outlineVariant
+                        OutlinedTextField(
+                            value = hexInput,
+                            onValueChange = { raw ->
+                                if (raw.length <= 9) hexInput = raw
+                            },
+                            label = { Text(s.tr("自定义色值", "Custom Hex")) },
+                            placeholder = { Text("#RRGGBB") },
+                            singleLine = true,
+                            isError = isHexInputInvalid,
+                            leadingIcon = {
+                                Box(
+                                    modifier = Modifier
+                                        .size(16.dp)
+                                        .clip(CircleShape)
+                                        .background(previewInputColor)
+                                        .border(0.75.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape)
+                                )
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = {
+                                normalizedInput?.let { validHex ->
+                                    hexInput = validHex
+                                    updateMd { it.copy(headingColors = it.headingColors + (activeLevel to validHex)) }
+                                }
+                            },
+                            enabled = normalizedInput != null && !normalizedInput.equals(currentHex, ignoreCase = true),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)
+                        ) {
+                            Text(s.tr("应用", "Apply"), style = MaterialTheme.typography.labelLarge)
+                        }
+                    }
+                    if (isHexInputInvalid) {
+                        Text(
+                            text = s.tr("请输入 6 位十六进制色值，如 #A85D2A", "Enter a 6-digit hex color, e.g. #A85D2A"),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.padding(top = 4.dp, start = 4.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(32.dp))
     }
+}
+
+private fun parseComposeColorOrFallback(hex: String, fallback: Color): Color {
+    val normalized = normalizeHexColor(hex) ?: return fallback
+    val rgb = normalized.substring(1).toIntOrNull(16) ?: return fallback
+    return Color(0xFF000000L or rgb.toLong())
 }
 
 // ===========================================================================
@@ -2061,6 +2493,7 @@ private fun markdownSummary(s: CreaminiStrings, prefs: AppPreferences): String {
     val md = prefs.markdownSettings
     val active = buildList {
         if (md.highlightQuotedText) add(s.tr("引号高亮", "Quotes"))
+        if (md.coloredHeadings) add(s.tr("标题分色", "Headings"))
         if (md.codeWrapLines) add(s.tr("代码换行", "Wrap"))
         if (md.showCodeLineNumbers) add(s.tr("代码行号", "Line #"))
         if (md.enableLatex) add("LaTeX")

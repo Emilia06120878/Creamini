@@ -2,7 +2,9 @@ package com.creamini.app.feature.todo
 
 import android.widget.Toast
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -400,7 +402,12 @@ fun TodoScreen(
                             Toast.LENGTH_SHORT
                         ).show()
                     },
-                    colorKey = colorKeyForTodo(todo, state.customLists)
+                    colorKey = colorKeyForTodo(todo, state.customLists),
+                    modifier = Modifier.animateItem(
+                        fadeInSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
+                        placementSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
+                        fadeOutSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow)
+                    )
                 )
             }
 
@@ -437,7 +444,13 @@ fun TodoScreen(
                         key = { _, item -> "completed_${item.id}" }
                     ) { _, todo ->
                         CreaminiCard(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .animateItem(
+                                    fadeInSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
+                                    placementSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
+                                    fadeOutSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow)
+                                ),
                             showAccentStrip = false,
                             containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.65f),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
@@ -719,12 +732,13 @@ private fun TodoSwipeableItem(
     onOpenEdit: () -> Unit,
     onDeleteRequest: () -> Unit,
     onSnooze: () -> Unit,
-    colorKey: CardColorKey
+    colorKey: CardColorKey,
+    modifier: Modifier = Modifier
 ) {
     val s = CreaminiThemeTokens.strings
     if (reorderMode) {
         CreaminiCard(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = modifier.fillMaxWidth(),
             colorKey = colorKey,
             showAccentStrip = false,
             containerColor = MaterialTheme.colorScheme.surface,
@@ -772,7 +786,7 @@ private fun TodoSwipeableItem(
         enableDismissFromStartToEnd = true,
         enableDismissFromEndToStart = true,
         backgroundContent = { TodoSwipeBackground(dismissState) },
-        modifier = Modifier.fillMaxWidth()
+        modifier = modifier.fillMaxWidth()
     ) {
         TodoRowCard(
             todo = todo,
@@ -986,15 +1000,31 @@ private fun TodoCircularCheckbox(
         animationSpec = tween(180),
         label = "checkboxBorder"
     )
-    val scale by animateFloatAsState(
-        targetValue = if (checked) 1f else 0.85f,
-        animationSpec = tween(160),
-        label = "checkScale"
+    // Subtle spring bounce on the check circle when todo.isCompleted toggles.
+    val circleScale by animateFloatAsState(
+        targetValue = if (checked) 1f else 0.86f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMediumLow
+        ),
+        label = "checkCircleBounce"
+    )
+    val checkScale by animateFloatAsState(
+        targetValue = if (checked) 1f else 0.55f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMediumLow
+        ),
+        label = "checkMarkBounce"
     )
 
     Box(
         modifier = Modifier
             .size(24.dp)
+            .graphicsLayer {
+                scaleX = circleScale
+                scaleY = circleScale
+            }
             .clip(CircleShape)
             .background(bg)
             .border(1.8.dp, borderColor, CircleShape)
@@ -1012,7 +1042,7 @@ private fun TodoCircularCheckbox(
                 tint = MaterialTheme.colorScheme.onPrimary,
                 modifier = Modifier
                     .size(15.dp)
-                    .graphicsLayer(scaleX = scale, scaleY = scale)
+                    .graphicsLayer(scaleX = checkScale, scaleY = checkScale)
             )
         }
     }

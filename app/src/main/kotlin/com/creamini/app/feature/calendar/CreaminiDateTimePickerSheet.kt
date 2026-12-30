@@ -1,11 +1,14 @@
 package com.creamini.app.feature.calendar
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -20,6 +23,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -55,13 +60,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -76,6 +81,7 @@ import com.creamini.core.lunar.LunarCalendarEngine
 import com.creamini.core.lunar.LunarDate
 import com.creamini.core.model.RecurrenceFrequency
 import com.creamini.core.model.RecurrenceRule
+import kotlinx.coroutines.launch
 import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
@@ -83,9 +89,13 @@ import java.time.LocalTime
 import java.time.YearMonth
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 import java.time.temporal.TemporalAdjusters
 import java.util.Locale
 import kotlin.math.abs
+
+private const val MINI_MONTH_PAGER_COUNT = 2400
+private const val MINI_MONTH_PAGER_CENTER = 1200
 
 /**
  * Unified schedule selection output shared by Calendar events and Todo items.
@@ -296,7 +306,8 @@ fun formatShortDateWithRelative(date: LocalDate, s: CreaminiStrings): String {
 }
 
 /**
- * Reusable embedded Mini Lunar Month Calendar with left/right month swipe & `< / >` controls.
+ * Reusable embedded Mini Lunar Month Calendar with silky 1:1 finger-tracking HorizontalPager
+ * & animated `< / >` controls.
  */
 @Composable
 fun CreaminiMiniLunarCalendar(
@@ -310,22 +321,32 @@ fun CreaminiMiniLunarCalendar(
     val ext = CreaminiThemeTokens.colors
     val hl = ext.activeHighlight
     val today = remember { LocalDate.now() }
+    val coroutineScope = rememberCoroutineScope()
 
-    var visibleMonth by remember { mutableStateOf(YearMonth.from(selectedDate ?: today)) }
+    val anchorMonth = remember { YearMonth.from(selectedDate ?: today) }
+    val pagerState = rememberPagerState(initialPage = MINI_MONTH_PAGER_CENTER) { MINI_MONTH_PAGER_COUNT }
 
-    // Keep visible month synced when external presets jump to a different month
+    val displayedMonth = remember(pagerState.currentPage, anchorMonth) {
+        anchorMonth.plusMonths((pagerState.currentPage - MINI_MONTH_PAGER_CENTER).toLong())
+    }
+
+    // Keep visible page smoothly synced when external presets or adjacent-month taps change selectedDate
     LaunchedEffect(selectedDate) {
         if (selectedDate != null) {
             val targetYm = YearMonth.from(selectedDate)
-            if (targetYm != visibleMonth) {
-                visibleMonth = targetYm
+            val targetPage = (MINI_MONTH_PAGER_CENTER +
+                ChronoUnit.MONTHS.between(anchorMonth, targetYm).toInt())
+                .coerceIn(0, MINI_MONTH_PAGER_COUNT - 1)
+            if (targetPage != pagerState.targetPage && targetPage != pagerState.currentPage) {
+                if (abs(targetPage - pagerState.currentPage) <= 24) {
+                    pagerState.animateScrollToPage(targetPage)
+                } else {
+                    pagerState.scrollToPage(targetPage)
+                }
             }
         }
     }
 
-    val weeks = remember(visibleMonth, weekStartsOnMonday) {
-        buildMiniMonthWeeks(visibleMonth, weekStartsOnMonday)
-    }
     val weekdayLabels = remember(weekStartsOnMonday, s.isEn) {
         if (s.isEn) {
             if (weekStartsOnMonday) listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
@@ -337,50 +358,7 @@ fun CreaminiMiniLunarCalendar(
     }
 
     Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .pointerInput(visibleMonth) {
-                val thresholdPx = 44.dp.toPx()
-                val slop = viewConfiguration.touchSlop
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    var totalDx = 0f
-                    var totalDy = 0f
-                    var lockedHorizontal = false
-                    var lockedVertical = false
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull { it.id == down.id }
-                            ?: event.changes.firstOrNull()
-                            ?: break
-                        if (!change.pressed) {
-                            if (lockedHorizontal && abs(totalDx) >= thresholdPx) {
-                                visibleMonth = if (totalDx < 0f) {
-                                    visibleMonth.plusMonths(1)
-                                } else {
-                                    visibleMonth.minusMonths(1)
-                                }
-                            }
-                            break
-                        }
-                        val delta = change.positionChange()
-                        totalDx += delta.x
-                        totalDy += delta.y
-                        if (!lockedHorizontal && !lockedVertical) {
-                            if (abs(totalDx) > slop || abs(totalDy) > slop) {
-                                if (abs(totalDx) > abs(totalDy)) {
-                                    lockedHorizontal = true
-                                } else {
-                                    lockedVertical = true
-                                }
-                            }
-                        }
-                        if (lockedHorizontal) {
-                            change.consume()
-                        }
-                    }
-                }
-            },
+        modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
@@ -398,7 +376,10 @@ fun CreaminiMiniLunarCalendar(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(
-                    onClick = { visibleMonth = visibleMonth.minusMonths(1) },
+                    onClick = {
+                        val prevPage = (pagerState.currentPage - 1).coerceAtLeast(0)
+                        coroutineScope.launch { pagerState.animateScrollToPage(prevPage) }
+                    },
                     modifier = Modifier.size(32.dp)
                 ) {
                     Icon(
@@ -408,7 +389,7 @@ fun CreaminiMiniLunarCalendar(
                     )
                 }
                 Text(
-                    text = formatMonthHeader(visibleMonth, s),
+                    text = formatMonthHeader(displayedMonth, s),
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurface,
@@ -416,7 +397,10 @@ fun CreaminiMiniLunarCalendar(
                     modifier = Modifier.weight(1f)
                 )
                 IconButton(
-                    onClick = { visibleMonth = visibleMonth.plusMonths(1) },
+                    onClick = {
+                        val nextPage = (pagerState.currentPage + 1).coerceAtMost(MINI_MONTH_PAGER_COUNT - 1)
+                        coroutineScope.launch { pagerState.animateScrollToPage(nextPage) }
+                    },
                     modifier = Modifier.size(32.dp)
                 ) {
                     Icon(
@@ -450,97 +434,147 @@ fun CreaminiMiniLunarCalendar(
                 }
             }
 
-            // Day grid
-            weeks.forEach { week ->
-                Row(modifier = Modifier.fillMaxWidth()) {
-                    week.forEach { date ->
-                        val isInMonth = YearMonth.from(date) == visibleMonth
-                        val isSelected = date == selectedDate
-                        val isToday = date == today
-                        val lunar = remember(date) { safeSolarToLunar(date) }
-                        val holiday = remember(date, customHolidayJson) {
-                            ChineseHolidayProvider.getHolidayInfo(date, customHolidayJson)
-                        }
-                        val hasSpecialLunar = lunar != null &&
-                            (!lunar.festival.isNullOrBlank() || !lunar.solarTerm.isNullOrBlank())
-                        val alpha = if (isInMonth) 1f else 0.35f
+            // 1:1 Finger-Tracking HorizontalPager Month Grid (fixed 6 rows for zero height jitter)
+            HorizontalPager(
+                state = pagerState,
+                modifier = Modifier.fillMaxWidth()
+            ) { page ->
+                val pageMonth = remember(page, anchorMonth) {
+                    anchorMonth.plusMonths((page - MINI_MONTH_PAGER_CENTER).toLong())
+                }
+                val weeks = remember(pageMonth, weekStartsOnMonday) {
+                    buildMiniMonthWeeks(pageMonth, weekStartsOnMonday)
+                }
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    weeks.forEach { week ->
+                        Row(modifier = Modifier.fillMaxWidth()) {
+                            week.forEach { date ->
+                                val isInMonth = YearMonth.from(date) == pageMonth
+                                val isSelected = date == selectedDate
+                                val isToday = date == today
+                                val lunar = remember(date) { safeSolarToLunar(date) }
+                                val holiday = remember(date, customHolidayJson) {
+                                    ChineseHolidayProvider.getHolidayInfo(date, customHolidayJson)
+                                }
+                                val hasSpecialLunar = lunar != null &&
+                                    (!lunar.festival.isNullOrBlank() || !lunar.solarTerm.isNullOrBlank())
+                                val alpha = if (isInMonth) 1f else 0.35f
 
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(if (s.isEn) 38.dp else 44.dp)
-                                .padding(1.5.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(
-                                    when {
+                                val bgColor by animateColorAsState(
+                                    targetValue = when {
                                         isSelected -> MaterialTheme.colorScheme.primary
                                         isToday -> hl.softBg
                                         else -> Color.Transparent
-                                    }
-                                )
-                                .then(
-                                    if (isToday && !isSelected) {
-                                        Modifier.border(
-                                            1.dp,
-                                            hl.border.copy(alpha = 0.7f),
-                                            RoundedCornerShape(10.dp)
-                                        )
-                                    } else {
-                                        Modifier
-                                    }
-                                )
-                                .clickable { onSelectDate(date) },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            if (holiday.badge != HolidayBadgeType.NONE) {
-                                val isHol = holiday.badge == HolidayBadgeType.HOLIDAY
-                                val badgeBg = if (isHol) ext.holidayRed else ext.workdayBadge
-                                Text(
-                                    text = if (s.isEn) {
-                                        if (isHol) "H" else "W"
-                                    } else {
-                                        if (isHol) "休" else "班"
                                     },
-                                    fontSize = 7.sp,
-                                    lineHeight = 8.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White,
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .padding(top = 1.dp, end = 1.dp)
-                                        .clip(RoundedCornerShape(3.dp))
-                                        .background(badgeBg.copy(alpha = alpha))
-                                        .padding(horizontal = 2.dp)
+                                    animationSpec = tween(180),
+                                    label = "miniDayBg"
                                 )
-                            }
-
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.Center
-                            ) {
-                                Text(
-                                    text = date.dayOfMonth.toString(),
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = if (isSelected || isToday) FontWeight.Bold else FontWeight.Medium,
-                                    color = when {
+                                val dayTextColor by animateColorAsState(
+                                    targetValue = when {
                                         isSelected -> MaterialTheme.colorScheme.onPrimary
                                         isToday -> hl.ink
                                         else -> MaterialTheme.colorScheme.onSurface.copy(alpha = alpha)
-                                    }
+                                    },
+                                    animationSpec = tween(180),
+                                    label = "miniDayText"
                                 )
-                                if (!s.isEn && lunar != null) {
-                                    Text(
-                                        text = lunar.displayLabel,
-                                        fontSize = 8.5.sp,
-                                        lineHeight = 10.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        color = when {
-                                            isSelected -> MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.88f)
-                                            hasSpecialLunar -> ext.holidayRed.copy(alpha = alpha)
-                                            else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = alpha)
+                                val lunarTextColor by animateColorAsState(
+                                    targetValue = when {
+                                        isSelected -> MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.88f)
+                                        hasSpecialLunar -> ext.holidayRed.copy(alpha = alpha)
+                                        else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = alpha)
+                                    },
+                                    animationSpec = tween(180),
+                                    label = "miniLunarText"
+                                )
+                                val cellScale by animateFloatAsState(
+                                    targetValue = if (isSelected) 1.04f else 1f,
+                                    animationSpec = spring(
+                                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                                        stiffness = Spring.StiffnessMedium
+                                    ),
+                                    label = "miniDayScale"
+                                )
+
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(if (s.isEn) 38.dp else 44.dp)
+                                        .padding(1.5.dp)
+                                        .graphicsLayer {
+                                            scaleX = cellScale
+                                            scaleY = cellScale
                                         }
-                                    )
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(bgColor)
+                                        .then(
+                                            if (isToday && !isSelected) {
+                                                Modifier.border(
+                                                    1.dp,
+                                                    hl.border.copy(alpha = 0.7f),
+                                                    RoundedCornerShape(10.dp)
+                                                )
+                                            } else {
+                                                Modifier
+                                            }
+                                        )
+                                        .clickable {
+                                            onSelectDate(date)
+                                            val tappedYm = YearMonth.from(date)
+                                            if (tappedYm != pageMonth) {
+                                                val targetPage = (MINI_MONTH_PAGER_CENTER +
+                                                    ChronoUnit.MONTHS.between(anchorMonth, tappedYm).toInt())
+                                                    .coerceIn(0, MINI_MONTH_PAGER_COUNT - 1)
+                                                coroutineScope.launch {
+                                                    pagerState.animateScrollToPage(targetPage)
+                                                }
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (holiday.badge != HolidayBadgeType.NONE) {
+                                        val isHol = holiday.badge == HolidayBadgeType.HOLIDAY
+                                        val badgeBg = if (isHol) ext.holidayRed else ext.workdayBadge
+                                        Text(
+                                            text = if (s.isEn) {
+                                                if (isHol) "H" else "W"
+                                            } else {
+                                                if (isHol) "休" else "班"
+                                            },
+                                            fontSize = 7.sp,
+                                            lineHeight = 8.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color.White,
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .padding(top = 1.dp, end = 1.dp)
+                                                .clip(RoundedCornerShape(3.dp))
+                                                .background(badgeBg.copy(alpha = alpha))
+                                                .padding(horizontal = 2.dp)
+                                        )
+                                    }
+
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.Center
+                                    ) {
+                                        Text(
+                                            text = date.dayOfMonth.toString(),
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = if (isSelected || isToday) FontWeight.Bold else FontWeight.Medium,
+                                            color = dayTextColor
+                                        )
+                                        if (!s.isEn && lunar != null) {
+                                            Text(
+                                                text = lunar.displayLabel,
+                                                fontSize = 8.5.sp,
+                                                lineHeight = 10.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                color = lunarTextColor
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1073,11 +1107,7 @@ private fun buildMiniMonthWeeks(month: YearMonth, weekStartsOnMonday: Boolean): 
         firstDay.dayOfWeek.value % 7
     }
     val gridStart = firstDay.minusDays(firstColOffset.toLong())
-    val lastDay = month.atEndOfMonth()
-    val totalDaysNeeded = firstColOffset + lastDay.dayOfMonth
-    val weekCount = ((totalDaysNeeded + 6) / 7).coerceAtLeast(5)
-
-    return List(weekCount) { w ->
+    return List(6) { w ->
         List(7) { d -> gridStart.plusDays((w * 7 + d).toLong()) }
     }
 }

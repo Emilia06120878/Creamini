@@ -4,6 +4,10 @@ import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.webkit.WebView
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -15,7 +19,9 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -35,6 +41,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -70,6 +78,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.TaskAlt
+import androidx.compose.material.icons.filled.VerticalAlignTop
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.filled.ZoomOut
 import androidx.compose.material3.AlertDialog
@@ -106,6 +115,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -117,10 +127,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -132,6 +146,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.zIndex
 import com.creamini.app.export.NoteExporter
 import com.creamini.core.designsystem.components.AiModelBadge
 import com.creamini.core.designsystem.components.CreaminiCard
@@ -146,6 +161,7 @@ import com.creamini.core.model.ItemLink
 import com.creamini.core.model.LinkItemType
 import com.creamini.core.model.Note
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.LocalDate
@@ -171,6 +187,134 @@ fun AiChatListScreen(
     val state by viewModel.listState.collectAsState()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val listState = rememberLazyListState()
+
+    val itemSpacingPx = remember(density) { with(density) { 10.dp.toPx() } }
+    val autoScrollThresholdPx = remember(density) { with(density) { 72.dp.toPx() } }
+
+    var localChats by remember { mutableStateOf(state.chats) }
+    var draggingId by remember { mutableStateOf<String?>(null) }
+    var draggingIndex by remember { mutableIntStateOf(-1) }
+    var dragOffsetY by remember { mutableFloatStateOf(0f) }
+    var dragPointerY by remember { mutableFloatStateOf(0f) }
+    var didReorderDuringDrag by remember { mutableStateOf(false) }
+    var lastDragEndMillis by remember { mutableLongStateOf(0L) }
+    var pendingPersistedOrder by remember { mutableStateOf<List<String>?>(null) }
+
+    LaunchedEffect(state.selectedModelFilter, state.selectedFolderId) {
+        pendingPersistedOrder = null
+    }
+
+    LaunchedEffect(pendingPersistedOrder) {
+        if (pendingPersistedOrder != null) {
+            delay(850L)
+            pendingPersistedOrder = null
+            if (draggingId == null) {
+                localChats = state.chats
+            }
+        }
+    }
+
+    LaunchedEffect(state.chats, draggingId) {
+        if (draggingId != null) return@LaunchedEffect
+        val pending = pendingPersistedOrder
+        if (pending != null) {
+            if (state.chats.map { it.id } == pending) {
+                pendingPersistedOrder = null
+                localChats = state.chats
+            }
+        } else {
+            localChats = state.chats
+        }
+    }
+
+    fun performSwapIfNeeded() {
+        val activeId = draggingId ?: return
+        val currentIdx = draggingIndex
+        if (currentIdx !in localChats.indices) return
+        val visibleItems = listState.layoutInfo.visibleItemsInfo
+        val draggedInfo = visibleItems.firstOrNull { it.key == activeId } ?: return
+        if (draggedInfo.index != currentIdx) return
+
+        val currentCenterY = draggedInfo.offset + draggedInfo.size / 2f + dragOffsetY
+
+        if (currentIdx > 0) {
+            val prevKey = localChats[currentIdx - 1].id
+            val prevInfo = visibleItems.firstOrNull { it.key == prevKey }
+            if (prevInfo != null) {
+                val prevCenterY = prevInfo.offset + prevInfo.size / 2f
+                if (currentCenterY < prevCenterY) {
+                    val firstIdx = listState.firstVisibleItemIndex
+                    val firstOff = listState.firstVisibleItemScrollOffset
+                    val updated = localChats.toMutableList()
+                    val moved = updated.removeAt(currentIdx)
+                    updated.add(currentIdx - 1, moved)
+                    localChats = updated
+                    draggingIndex = currentIdx - 1
+                    dragOffsetY += (prevInfo.size + itemSpacingPx)
+                    didReorderDuringDrag = true
+                    if (currentIdx - 1 == 0 || currentIdx == 0) {
+                        listState.requestScrollToItem(firstIdx, firstOff)
+                    }
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    return
+                }
+            }
+        }
+
+        if (currentIdx < localChats.lastIndex) {
+            val nextKey = localChats[currentIdx + 1].id
+            val nextInfo = visibleItems.firstOrNull { it.key == nextKey }
+            if (nextInfo != null) {
+                val nextCenterY = nextInfo.offset + nextInfo.size / 2f
+                if (currentCenterY > nextCenterY) {
+                    val firstIdx = listState.firstVisibleItemIndex
+                    val firstOff = listState.firstVisibleItemScrollOffset
+                    val updated = localChats.toMutableList()
+                    val moved = updated.removeAt(currentIdx)
+                    updated.add(currentIdx + 1, moved)
+                    localChats = updated
+                    draggingIndex = currentIdx + 1
+                    dragOffsetY -= (nextInfo.size + itemSpacingPx)
+                    didReorderDuringDrag = true
+                    if (currentIdx == 0) {
+                        listState.requestScrollToItem(firstIdx, firstOff)
+                    }
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                }
+            }
+        }
+    }
+
+    // Smooth auto-scroll while dragging near top or bottom edges of the list
+    LaunchedEffect(draggingId) {
+        if (draggingId == null) return@LaunchedEffect
+        while (isActive && draggingId != null) {
+            val viewportHeight = listState.layoutInfo.viewportSize.height.toFloat()
+            val y = dragPointerY
+            val scrollDelta = when {
+                y < autoScrollThresholdPx && listState.canScrollBackward -> {
+                    val ratio = ((autoScrollThresholdPx - y) / autoScrollThresholdPx).coerceIn(0f, 1f)
+                    -(6f + 16f * ratio)
+                }
+                y > viewportHeight - autoScrollThresholdPx && listState.canScrollForward -> {
+                    val ratio = ((y - (viewportHeight - autoScrollThresholdPx)) / autoScrollThresholdPx).coerceIn(0f, 1f)
+                    (6f + 16f * ratio)
+                }
+                else -> 0f
+            }
+            if (scrollDelta != 0f) {
+                val consumed = listState.scrollBy(scrollDelta)
+                if (consumed != 0f) {
+                    dragOffsetY += consumed
+                    performSwapIfNeeded()
+                }
+            }
+            delay(16L)
+        }
+    }
 
     var showImportSheet by remember { mutableStateOf(false) }
     var showNewFolderDialog by remember { mutableStateOf(false) }
@@ -240,9 +384,18 @@ fun AiChatListScreen(
                     )
                 }
                 Text(
-                    text = s.tr("离线 Markdown 对话与阅读批注", "Offline Markdown chats & reading notes"),
+                    text = if (localChats.size >= 2) {
+                        s.tr(
+                            "离线 Markdown 批注 · 长按卡片可上下拖拽排序",
+                            "Offline Markdown chats · Long-press any card to reorder"
+                        )
+                    } else {
+                        s.tr("离线 Markdown 对话与阅读批注", "Offline Markdown chats & reading notes")
+                    },
                     style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
             FilledTonalButton(
@@ -420,7 +573,7 @@ fun AiChatListScreen(
         Spacer(Modifier.height(4.dp))
 
         // Main Chat Archive List
-        if (state.chats.isEmpty()) {
+        if (localChats.isEmpty()) {
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -440,18 +593,95 @@ fun AiChatListScreen(
             }
         } else {
             LazyColumn(
+                state = listState,
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth(),
+                    .fillMaxWidth()
+                    .pointerInput(Unit) {
+                        detectDragGesturesAfterLongPress(
+                            onDragStart = { offset ->
+                                if (localChats.size < 2) return@detectDragGesturesAfterLongPress
+                                val pointerInContentY = offset.y - listState.layoutInfo.beforeContentPadding
+                                val hit = listState.layoutInfo.visibleItemsInfo.firstOrNull { item ->
+                                    pointerInContentY >= item.offset && pointerInContentY <= item.offset + item.size
+                                }
+                                val hitKey = hit?.key as? String ?: return@detectDragGesturesAfterLongPress
+                                val idx = localChats.indexOfFirst { it.id == hitKey }
+                                if (idx < 0) return@detectDragGesturesAfterLongPress
+
+                                draggingId = hitKey
+                                draggingIndex = idx
+                                dragOffsetY = 0f
+                                dragPointerY = offset.y
+                                didReorderDuringDrag = false
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                performAiChatDragTick(context)
+                            },
+                            onDrag = { change, dragAmount ->
+                                if (draggingId == null) return@detectDragGesturesAfterLongPress
+                                change.consume()
+                                dragOffsetY += dragAmount.y
+                                dragPointerY = change.position.y
+                                performSwapIfNeeded()
+                            },
+                            onDragEnd = {
+                                val shouldPersist = didReorderDuringDrag
+                                val orderedIds = localChats.map { it.id }
+                                draggingId = null
+                                draggingIndex = -1
+                                dragOffsetY = 0f
+                                didReorderDuringDrag = false
+                                lastDragEndMillis = System.currentTimeMillis()
+                                if (shouldPersist && orderedIds.size >= 2) {
+                                    pendingPersistedOrder = orderedIds
+                                    viewModel.reorderChats(orderedIds)
+                                }
+                            },
+                            onDragCancel = {
+                                draggingId = null
+                                draggingIndex = -1
+                                dragOffsetY = 0f
+                                didReorderDuringDrag = false
+                                lastDragEndMillis = System.currentTimeMillis()
+                                localChats = state.chats
+                            }
+                        )
+                    },
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 96.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                items(state.chats, key = { it.id }) { chat ->
+                itemsIndexed(localChats, key = { _, chat -> chat.id }) { index, chat ->
+                    val isDragging = draggingId == chat.id
+                    val cardModifier = if (isDragging) {
+                        Modifier
+                            .zIndex(10f)
+                            .graphicsLayer {
+                                translationY = dragOffsetY
+                                scaleX = 1.03f
+                                scaleY = 1.03f
+                            }
+                    } else {
+                        Modifier.animateItem()
+                    }
+
                     AiChatArchiveCard(
                         chat = chat,
-                        onOpen = { onOpenChat(chat.id) },
+                        isDragging = isDragging,
+                        canMoveToTop = index > 0,
+                        onOpen = {
+                            if (draggingId == null && System.currentTimeMillis() - lastDragEndMillis > 250L) {
+                                onOpenChat(chat.id)
+                            }
+                        },
+                        onMoveToTop = {
+                            val reordered = listOf(chat) + localChats.filterNot { it.id == chat.id }
+                            localChats = reordered
+                            pendingPersistedOrder = reordered.map { it.id }
+                            viewModel.moveChatToTop(chat.id)
+                        },
                         onMoveToPrivate = { viewModel.moveToPrivate(chat.id, true) },
-                        onDelete = { viewModel.deleteChat(chat.id) }
+                        onDelete = { viewModel.deleteChat(chat.id) },
+                        modifier = cardModifier
                     )
                 }
             }
@@ -732,12 +962,17 @@ private fun ManageCustomAiTagsDialog(
 @Composable
 private fun AiChatArchiveCard(
     chat: Note,
+    isDragging: Boolean,
+    canMoveToTop: Boolean,
     onOpen: () -> Unit,
+    onMoveToTop: () -> Unit,
     onMoveToPrivate: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val s = CreaminiThemeTokens.strings
-    val activeHl = CreaminiThemeTokens.colors.activeHighlight
+    val extColors = CreaminiThemeTokens.colors
+    val activeHl = extColors.activeHighlight
     var menuExpanded by remember { mutableStateOf(false) }
     val charCount = remember(chat.plainText, chat.contentRaw, s.isEn) {
         formatCharCount(chat.plainText.ifBlank { chat.contentRaw }.length, s.isEn)
@@ -745,10 +980,20 @@ private fun AiChatArchiveCard(
     val progress = chat.readProgress.coerceIn(0f, 1f)
     val progressPercent = (progress * 100f).roundToInt()
 
+    val baseTint = extColors.cardColors(chat.colorKey).tint
+    val dragContainerColor = if (isDragging) {
+        lerp(baseTint, MaterialTheme.colorScheme.primaryContainer, 0.22f)
+    } else {
+        null
+    }
+
     CreaminiCard(
         colorKey = chat.colorKey,
         onClick = onOpen,
-        modifier = Modifier.fillMaxWidth()
+        containerColor = dragContainerColor,
+        borderColor = if (isDragging) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+        shadowElevation = if (isDragging) 8.dp else 0.dp,
+        modifier = modifier.fillMaxWidth()
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -780,6 +1025,16 @@ private fun AiChatArchiveCard(
                     onDismissRequest = { menuExpanded = false },
                     shape = RoundedCornerShape(16.dp)
                 ) {
+                    if (canMoveToTop) {
+                        DropdownMenuItem(
+                            text = { Text(s.tr("移到最前", "Move to Top")) },
+                            leadingIcon = { Icon(Icons.Default.VerticalAlignTop, contentDescription = null) },
+                            onClick = {
+                                menuExpanded = false
+                                onMoveToTop()
+                            }
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text(s.tr("移入私密空间", "Move to Private Vault")) },
                         leadingIcon = { Icon(Icons.Default.Lock, contentDescription = null) },
@@ -1559,6 +1814,9 @@ fun AiChatReaderScreen(
                         },
                         onMermaidZoom = { svgHtml ->
                             zoomedMermaidSvg = svgHtml
+                        },
+                        onCodeFontScaleChanged = { scale ->
+                            viewModel.updateCodeFontScale(scale)
                         }
                     )
 
@@ -2560,6 +2818,20 @@ private fun MermaidZoomViewerDialog(
 // ---------------------------------------------------------------------------
 // Formatting & Color Helpers
 // ---------------------------------------------------------------------------
+
+private fun performAiChatDragTick(context: Context) {
+    runCatching {
+        val effect = VibrationEffect.createOneShot(25L, VibrationEffect.DEFAULT_AMPLITUDE)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val manager = context.getSystemService(VibratorManager::class.java)
+            manager?.defaultVibrator?.vibrate(effect)
+        } else {
+            @Suppress("DEPRECATION")
+            val vibrator = context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            if (vibrator?.hasVibrator() == true) vibrator.vibrate(effect)
+        }
+    }
+}
 
 private fun orderedHighlightKeys(preferred: HighlightColorKey): List<HighlightColorKey> {
     return listOf(preferred) + HighlightColorKey.entries.filterNot { it == preferred }

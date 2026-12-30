@@ -9,6 +9,11 @@
   let tocItems = [];
   let cachedAnnotations = [];
   let lastRenderedMarkdown = '';
+  let currentCodeFontScale = 1.0;
+  let isPinchingCode = false;
+  let codeZoomToastEl = null;
+  let codeZoomToastTimer = null;
+
   let renderOptions = {
     highlightQuotedText: true,
     codeWrapLines: false,
@@ -16,8 +21,13 @@
     enableLatex: true,
     enableMermaid: true,
     defaultFoldThinking: true,
+    treatBlockquoteAsThinking: true,
+    codeFontScale: 1.0,
     lang: 'zh'
   };
+
+  const CODE_SCALE_MIN = 0.65;
+  const CODE_SCALE_MAX = 1.85;
 
   function uiText(zh, en) {
     return renderOptions.lang === 'en' ? en : zh;
@@ -52,6 +62,13 @@
       .replace(/"/g, '&quot;');
   }
 
+  function unescapeBasicEntities(str) {
+    return String(str || '')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;|&apos;/g, "'")
+      .replace(/&amp;/g, '&');
+  }
+
   function utf8ToBase64(str) {
     try {
       const bytes = new TextEncoder().encode(str);
@@ -71,6 +88,76 @@
       return new TextDecoder().decode(bytes);
     } catch (e) {
       return '';
+    }
+  }
+
+  function clampCodeScale(scale, livePinch) {
+    const num = Number(scale);
+    if (!Number.isFinite(num)) return 1.0;
+    const clamped = Math.min(CODE_SCALE_MAX, Math.max(CODE_SCALE_MIN, num));
+    if (livePinch) {
+      return Math.round(clamped * 1000) / 1000;
+    }
+    const snapped = Math.round(clamped * 20) / 20;
+    return Math.min(CODE_SCALE_MAX, Math.max(CODE_SCALE_MIN, snapped));
+  }
+
+  function updateCodeZoomButtons(scale) {
+    const show = Math.abs(scale - 1.0) >= 0.03;
+    const label = Math.round(scale * 100) + '% ↺';
+    document.querySelectorAll('.code-zoom-btn').forEach(function (btn) {
+      if (show) {
+        btn.style.display = 'inline-flex';
+        btn.textContent = label;
+      } else {
+        btn.style.display = 'none';
+        btn.textContent = '100%';
+      }
+    });
+  }
+
+  function updateCodeScrollFade(card) {
+    const wrap = card.querySelector('.code-scroll-wrap');
+    const pre = card.querySelector('pre');
+    if (!wrap || !pre) return;
+    const hasOverflow = pre.scrollWidth > pre.clientWidth + 2;
+    wrap.classList.toggle('no-overflow', !hasOverflow);
+    wrap.classList.toggle('at-end', !hasOverflow || pre.scrollLeft + pre.clientWidth >= pre.scrollWidth - 2);
+  }
+
+  function applyCodeFontScale(scale, notifyAndroid, livePinch) {
+    const finalScale = clampCodeScale(scale, !!livePinch);
+    currentCodeFontScale = finalScale;
+    renderOptions.codeFontScale = finalScale;
+    document.documentElement.style.setProperty('--code-font-scale', String(finalScale));
+    updateCodeZoomButtons(finalScale);
+    requestAnimationFrame(function () {
+      root.querySelectorAll('.code-card').forEach(updateCodeScrollFade);
+    });
+    if (notifyAndroid && window.AndroidBridge && window.AndroidBridge.onCodeFontScaleChanged) {
+      window.AndroidBridge.onCodeFontScaleChanged(finalScale);
+    }
+  }
+
+  function ensureCodeZoomToast() {
+    if (codeZoomToastEl && document.body.contains(codeZoomToastEl)) return codeZoomToastEl;
+    const el = document.createElement('div');
+    el.className = 'code-zoom-toast';
+    el.setAttribute('aria-live', 'polite');
+    document.body.appendChild(el);
+    codeZoomToastEl = el;
+    return el;
+  }
+
+  function showCodeZoomToast(scale, autoHideMs) {
+    const el = ensureCodeZoomToast();
+    el.textContent = Math.round(scale * 100) + '%';
+    el.classList.add('visible');
+    clearTimeout(codeZoomToastTimer);
+    if (typeof autoHideMs === 'number' && autoHideMs > 0) {
+      codeZoomToastTimer = setTimeout(function () {
+        el.classList.remove('visible');
+      }, autoHideMs);
     }
   }
 
@@ -145,47 +232,596 @@
       codeBodyHtml = highlighted;
     }
 
-    return `
-      <div class="code-card">
-        <div class="code-header">
-          <span class="code-lang">${escapeHtml(displayLang)}</span>
-          <button class="code-copy-btn" type="button" data-copy-b64="${b64}">${copyLabel}</button>
-        </div>
-        <pre class="${preClasses}"><code class="hljs language-${escapeHtml(displayLang)}">${codeBodyHtml}</code></pre>
-      </div>
-    `;
+    return (
+      `<div class="code-card">` +
+        `<div class="code-header">` +
+          `<span class="code-lang">${escapeHtml(displayLang)}</span>` +
+          `<div class="code-actions">` +
+            `<button class="code-zoom-btn" type="button" style="display:none">100%</button>` +
+            `<button class="code-copy-btn" type="button" data-copy-b64="${b64}">${copyLabel}</button>` +
+          `</div>` +
+        `</div>` +
+        `<div class="code-scroll-wrap">` +
+          `<pre class="${preClasses}"><code class="hljs language-${escapeHtml(displayLang)}">${codeBodyHtml}</code></pre>` +
+        `</div>` +
+      `</div>`
+    );
   };
 
-  // Preprocess <think>...</think> and <details> blocks + optional math extraction before markdown-it
+  // ---------------------------------------------------------------------------
+  // Universal AI Thinking Content Recognition & Preprocessing
+  // ---------------------------------------------------------------------------
+
+  function isThinkingSummaryText(text) {
+    const clean = String(text || '').trim();
+    if (!clean) return false;
+    return /(?:已深度思考|深度思考|思考过程|思维链|推理过程|思考中|思考了|思考用时|思考耗时|深度推理|内部思考|推理链路|模型思考)/i.test(clean) ||
+      /\b(?:thinking(?:\s+process)?|thought(?:\s+for|\s+process)?|reasoning(?:\s+process)?|chain\s+of\s+thought|internal\s+monologue|deep\s+thinking)\b/i.test(clean);
+  }
+
+  function extractAttrMetadata(attrStr) {
+    const raw = unescapeBasicEntities(attrStr || '');
+    let duration = '';
+    let label = '';
+
+    const durMatch = raw.match(/\b(?:duration|time|elapsed|cost)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/i);
+    if (durMatch) {
+      duration = (durMatch[1] || durMatch[2] || durMatch[3] || '').trim();
+    } else {
+      const secMatch = raw.match(/\b(?:seconds|secs|sec)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/i);
+      if (secMatch) {
+        const val = (secMatch[1] || secMatch[2] || secMatch[3] || '').trim();
+        if (val) {
+          duration = /^\d+(?:\.\d+)?$/.test(val) ? uiText(`${val} 秒`, `${val}s`) : val;
+        }
+      }
+    }
+
+    const titleMatch = raw.match(/\b(?:title|label|summary)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/i);
+    if (titleMatch) {
+      label = (titleMatch[1] || titleMatch[2] || titleMatch[3] || '').trim();
+    }
+
+    return { duration, label };
+  }
+
+  function stripOuterDecoration(line) {
+    let s = String(line || '').trim();
+    // Strip leading decorative thinking emojis
+    s = s.replace(/^(?:[💭🧠🤔💡✨✦⚡🔍📝🤖]+\s*)+/, '').trim();
+    // Iteratively peel outer balanced wrappers: **...**, __...__, *...*, _..._, 【...】
+    let changed = true;
+    while (changed && s.length > 0) {
+      changed = false;
+      if (/^\*\*[\s\S]+\*\*$/.test(s) && s.indexOf('**', 2) === s.length - 2) {
+        s = s.slice(2, -2).trim();
+        changed = true;
+      } else if (/^__[\s\S]+__$/.test(s) && s.indexOf('__', 2) === s.length - 2) {
+        s = s.slice(2, -2).trim();
+        changed = true;
+      } else if (/^\*[^*]+\*$/.test(s)) {
+        s = s.slice(1, -1).trim();
+        changed = true;
+      } else if (/^_[^_]+_$/.test(s)) {
+        s = s.slice(1, -1).trim();
+        changed = true;
+      } else if (/^【[^】]+】$/.test(s)) {
+        s = s.slice(1, -1).trim();
+        changed = true;
+      }
+    }
+    return s;
+  }
+
+  /**
+   * Parses a candidate thinking header line (from blockquote, heading, or standalone bold label).
+   * Returns { label, duration, inlineBody } or null if not a thinking header.
+   * Strict about trailing text without a colon so ordinary prose sentences are never falsely matched.
+   */
+  function parseThinkingHeaderLine(rawLine, allowInlineBody) {
+    const trimmed = String(rawLine || '').trim();
+    if (!trimmed) return null;
+
+    // Peel leading emoji and optional outer bold/italic before matching
+    let work = trimmed.replace(/^(?:[💭🧠🤔💡✨✦⚡🔍📝🤖]+\s*)+/, '').trim();
+    // Handle bold wrapping around just the label before a colon: **思考过程：** content
+    // or around the whole line: **已深度思考（用时 14 秒）**
+    let stripped = work;
+    let inlineBody = '';
+
+    // Check if there is a colon separating header from inline body
+    const colonMatch = stripped.match(/^([^:：\n]{1,64})[:：]\s*(.*)$/);
+    let headerCandidate = stripped;
+    let hasColon = false;
+    if (colonMatch) {
+      const leftRaw = colonMatch[1].trim();
+      const leftClean = stripOuterDecoration(leftRaw);
+      let rightRaw = (colonMatch[2] || '').trim();
+      // If bold/italic opened before the colon and closed right after it (e.g. "**思考过程：**正文"), strip closing marker
+      if (/^(?:\*\*|__)/.test(leftRaw) && !/(?:\*\*|__)$/.test(leftRaw)) {
+        rightRaw = rightRaw.replace(/^(?:\*\*|__)\s*/, '').trim();
+      } else if (/^[*_]/.test(leftRaw) && !/[*_]$/.test(leftRaw)) {
+        rightRaw = rightRaw.replace(/^[*_]\s*/, '').trim();
+      } else {
+        rightRaw = rightRaw.replace(/^[*_]+(?=\s|$)/, '').trim();
+      }
+      if (leftClean) {
+        headerCandidate = leftClean;
+        hasColon = true;
+        if (allowInlineBody && rightRaw.length > 0) {
+          inlineBody = rightRaw;
+        }
+      }
+    } else {
+      headerCandidate = stripOuterDecoration(stripped);
+    }
+
+    // Remove stray markdown emphasis left inside e.g. **思考过程**: -> clean
+    const clean = headerCandidate
+      .replace(/^(?:[💭🧠🤔💡✨✦⚡🔍📝🤖]+\s*)+/, '')
+      .replace(/^[*_]+|[*_]+$/g, '')
+      .replace(/[:：]\s*$/, '')
+      .trim();
+
+    if (!clean || clean.length > 72) return null;
+
+    const zhHeaderRe = /^(已深度思考|深度思考|思考过程|思维链|推理过程|思考中|思考了|思考用时|思考耗时|深度推理|内部思考|推理链路|模型思考)(?:\s*[（(]([^）)\n]{1,40})[）)]|\s*(?:用时|耗时|了)?\s*\d+(?:\.\d+)?\s*(?:秒|s|sec|secs|seconds?|分|分钟|min|mins|m|ms)(?:\s*\d+\s*(?:秒|s))?|\s*\.{2,3}|\s*…)*$/i;
+    const enHeaderRe = /^(thinking\s+process|chain\s+of\s+thought|reasoning\s+process|internal\s+monologue|thought\s+process|deep\s+thinking|thought\s+for\s+\d+(?:\.\d+)?\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|ms)(?:\s+(?:and\s+)?\d+(?:\.\d+)?\s*(?:s|sec|secs|second|seconds?))?|thought\s+for\s+(?:a\s+few\s+seconds|less\s+than\s+a\s+second|a\s+moment|a\s+second)|thinking|reasoning)(?:\s*\(([^)\n]{1,40})\)|\s+for\s+(\d+(?:\.\d+)?\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|ms))|\s+(\d+(?:\.\d+)?\s*(?:s|sec|secs|seconds?|m|min))|\s*\.{2,3}|\s*…)*$/i;
+
+    const zhMatch = clean.match(zhHeaderRe);
+    const enMatch = zhMatch ? null : clean.match(enHeaderRe);
+
+    if (!zhMatch && !enMatch) {
+      return null;
+    }
+
+    // If there was a colon, ensure any non-empty remainder is allowed; if not allowed and non-empty, reject
+    if (hasColon && !allowInlineBody && colonMatch) {
+      let rem = (colonMatch[2] || '').trim();
+      rem = rem.replace(/^[*_]+/, '').trim();
+      if (rem.length > 0) return null;
+    }
+
+    // Clean trailing ellipsis from label for crisp presentation
+    let displayLabel = clean.replace(/\s*(?:\.{2,3}|…)+$/, '').trim();
+    // Extract concise duration if present inside parentheses or directly
+    let duration = '';
+    const durInner = displayLabel.match(/(?:用时|耗时|for)\s*(\d+(?:\.\d+)?\s*(?:秒|s|sec|secs|second|seconds|分|分钟|min|mins|minute|minutes|ms)(?:\s*\d+\s*(?:秒|s))?)/i) ||
+      displayLabel.match(/\b(\d+(?:\.\d+)?\s*(?:秒|s|sec|secs|second|seconds|分|分钟|min|mins|minute|minutes|ms))\b/i);
+    if (durInner) {
+      duration = durInner[1].trim();
+    }
+
+    return {
+      label: displayLabel,
+      duration: duration,
+      inlineBody: inlineBody
+    };
+  }
+
+  function isDividerLine(line) {
+    return /^[ \t]{0,3}(?:---+|\*\*\*+|___+)[ \t]*$/.test(line);
+  }
+
+  function isExplicitAnswerMarker(line) {
+    const trimmed = String(line || '').trim();
+    if (!trimmed) return false;
+    return /^(?:#{1,6}\s+)?(?:[💬✨📝🤖]+\s*)?(?:\*\*|__|【)?(?:最终)?(?:正式回答|回答|回复|答案|结论|Answer|Final\s+Answer|Response|Reply|Output)(?:\*\*|__|】)?[:：]?\s*$/i.test(trimmed);
+  }
+
+  function formatThinkingTitle(customLabel, durationText, charCount, preserveExactSummary) {
+    if (preserveExactSummary && customLabel) {
+      return customLabel;
+    }
+    const unit = uiText('字', 'chars');
+    const countSuffix = charCount > 0 ? ` · ${charCount} ${unit}` : '';
+    const cleanLabel = (customLabel || '').trim();
+    const cleanDur = (durationText || '').trim();
+
+    if (cleanLabel) {
+      // Avoid duplicating duration if customLabel already contains it
+      if (cleanDur && !cleanLabel.toLowerCase().includes(cleanDur.toLowerCase())) {
+        return `${cleanLabel} · ${cleanDur}${countSuffix}`;
+      }
+      return `${cleanLabel}${countSuffix}`;
+    }
+
+    const base = uiText('思考过程', 'Thinking');
+    if (cleanDur) {
+      return `${base} · ${cleanDur}${countSuffix}`;
+    }
+    return `${base}${countSuffix}`;
+  }
+
+  function buildThinkingCardHtml(bodyMd, opts, placeholders) {
+    const options = opts || {};
+    const restoredBody = restoreCodePlaceholders(bodyMd || '', placeholders.codePlaceholders, placeholders.inlineCodePlaceholders);
+    const trimmed = restoredBody.trim();
+    const charCount = trimmed.length;
+    const title = formatThinkingTitle(
+      options.label || '',
+      options.duration || '',
+      charCount,
+      !!options.preserveExactSummary
+    );
+    const collapsed = typeof options.collapsed === 'boolean'
+      ? options.collapsed
+      : !!renderOptions.defaultFoldThinking;
+    const cardClass = collapsed ? 'thinking-card collapsed' : 'thinking-card';
+    const ariaExpanded = collapsed ? 'false' : 'true';
+    const hintText = collapsed ? uiText('展开', 'Show') : uiText('收起', 'Hide');
+    const renderedInner = renderInnerRichMarkdown(trimmed, placeholders);
+
+    return (
+      `<div class="${cardClass}" data-thinking-card="1">` +
+        `<button type="button" class="thinking-header" aria-expanded="${ariaExpanded}">` +
+          `<span class="thinking-chevron" aria-hidden="true">▸</span>` +
+          `<span class="thinking-icon" aria-hidden="true">✦</span>` +
+          `<span class="thinking-title">${escapeHtml(title)}</span>` +
+          `<span class="thinking-hint">${escapeHtml(hintText)}</span>` +
+        `</button>` +
+        `<div class="thinking-body-wrap">` +
+          `<div class="thinking-body">` +
+            `<div class="thinking-body-inner">${renderedInner}</div>` +
+          `</div>` +
+        `</div>` +
+      `</div>`
+    );
+  }
+
+  function pushDetailsCard(html, detailsPlaceholders) {
+    const id = `@@DETAILSCARD_${detailsPlaceholders.length}@@`;
+    detailsPlaceholders.push(html);
+    return `\n\n${id}\n\n`;
+  }
+
+  function restoreCodePlaceholders(str, codePlaceholders, inlineCodePlaceholders) {
+    let out = String(str || '');
+    if (inlineCodePlaceholders && inlineCodePlaceholders.length > 0) {
+      out = out.replace(/@@INLINECODE_(\d+)@@/g, function (_, idx) {
+        return inlineCodePlaceholders[Number(idx)] || '';
+      });
+    }
+    if (codePlaceholders && codePlaceholders.length > 0) {
+      out = out.replace(/@@CODEBLOCK_(\d+)@@/g, function (_, idx) {
+        return codePlaceholders[Number(idx)] || '';
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Line-based fenced block scanner:
+   * - Normal fenced code blocks (``` / ~~~) are protected as @@CODEBLOCK_n@@
+   * - Fenced thinking blocks (```thinking / ```thought / ```reasoning / ```think, or ~~~ variants)
+   *   are converted directly into smooth collapsible thinking cards.
+   */
+  function processFencedBlocks(text, placeholders) {
+    const lines = text.split('\n');
+    const out = [];
+    const openRe = /^([ \t]{0,3})(`{3,}|~{3,})([^\n]*)$/;
+
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(openRe);
+      if (!m) {
+        out.push(lines[i]);
+        continue;
+      }
+
+      const fenceSeq = m[2];
+      const fenceChar = fenceSeq[0];
+      const fenceLen = fenceSeq.length;
+      const info = (m[3] || '').trim();
+
+      // CommonMark rule: backtick fence info strings cannot contain backticks
+      if (fenceChar === '`' && info.indexOf('`') !== -1) {
+        out.push(lines[i]);
+        continue;
+      }
+
+      const closeRe = new RegExp(`^[ \\t]{0,3}${fenceChar}{${fenceLen},}[ \\t]*$`);
+      let closeIdx = -1;
+      for (let j = i + 1; j < lines.length; j++) {
+        if (closeRe.test(lines[j])) {
+          closeIdx = j;
+          break;
+        }
+      }
+
+      const langToken = info.split(/\s+/)[0].toLowerCase();
+      const isThinkingFence = /^(?:thinking|thought|reasoning|think)$/.test(langToken);
+
+      if (closeIdx !== -1 && isThinkingFence) {
+        const innerMd = lines.slice(i + 1, closeIdx).join('\n');
+        const extraInfo = info.slice(langToken.length).trim();
+        let duration = '';
+        if (extraInfo) {
+          const cleanedExtra = extraInfo.replace(/^[（(]|[）)]$/g, '').trim();
+          if (cleanedExtra.length <= 32) duration = cleanedExtra;
+        }
+        const cardHtml = buildThinkingCardHtml(innerMd, { duration: duration }, placeholders);
+        out.push(pushDetailsCard(cardHtml, placeholders.detailsPlaceholders).trim());
+        i = closeIdx;
+        continue;
+      }
+
+      // Protect normal fenced block (including unclosed fences to EOF)
+      const endIdx = closeIdx !== -1 ? closeIdx : lines.length - 1;
+      const block = lines.slice(i, endIdx + 1).join('\n');
+      const id = `@@CODEBLOCK_${placeholders.codePlaceholders.length}@@`;
+      placeholders.codePlaceholders.push(block);
+      out.push(id);
+      i = endIdx;
+    }
+
+    return out.join('\n');
+  }
+
+  /**
+   * Protects inline backtick code spans on each line so inline references like `<think>`
+   * or `$HOME` never trigger thinking-tag or LaTeX replacement.
+   */
+  function protectInlineCode(text, inlineCodePlaceholders) {
+    return text.replace(/(`+)([^`\n]+?)\1/g, function (full) {
+      const id = `@@INLINECODE_${inlineCodePlaceholders.length}@@`;
+      inlineCodePlaceholders.push(full);
+      return id;
+    });
+  }
+
+  /**
+   * Detects and converts blockquote-style thinking blocks (Kimi, DeepSeek, Doubao, Yuanbao, Cherry Studio, etc.).
+   * - When `renderOptions.treatBlockquoteAsThinking` is true (default), any contiguous leading `>` blockquote
+   *   run with non-empty content is converted into a collapsible `.thinking-card` (preserving explicit header
+   *   labels/durations when present, or using the default localized thinking header + char count otherwise).
+   * - When `renderOptions.treatBlockquoteAsThinking` is false, only blockquote runs starting with an explicit
+   *   thinking header (e.g. `> **思考过程**`, `> Thought for 12s`) are folded, leaving plain quotes as `<blockquote>`.
+   */
+  function processBlockquoteThinking(text, placeholders) {
+    const lines = text.split('\n');
+    const out = [];
+    const bqLineRe = /^[ \t]{0,3}>[ \t]?(.*)$/;
+    const treatAllBlockquotes = renderOptions.treatBlockquoteAsThinking !== false;
+
+    let i = 0;
+    while (i < lines.length) {
+      if (!bqLineRe.test(lines[i])) {
+        out.push(lines[i]);
+        i++;
+        continue;
+      }
+
+      // Collect contiguous blockquote run (stopping immediately at blank or non-">" line;
+      // multi-paragraph thinking joined by bare ">" lines stays unified in one card).
+      const runStart = i;
+      const strippedLines = [];
+      while (i < lines.length && bqLineRe.test(lines[i])) {
+        const m = lines[i].match(bqLineRe);
+        strippedLines.push(m[1]);
+        i++;
+      }
+
+      // Find first non-empty line inside this blockquote run (skip completely empty ">" runs)
+      let firstIdx = -1;
+      for (let k = 0; k < strippedLines.length; k++) {
+        if (strippedLines[k].trim().length > 0) {
+          firstIdx = k;
+          break;
+        }
+      }
+
+      if (firstIdx === -1) {
+        for (let k = runStart; k < i; k++) out.push(lines[k]);
+        continue;
+      }
+
+      const headerInfo = parseThinkingHeaderLine(strippedLines[firstIdx], true);
+      if (!headerInfo) {
+        if (!treatAllBlockquotes) {
+          for (let k = runStart; k < i; k++) out.push(lines[k]);
+          continue;
+        }
+
+        const bodyMd = strippedLines.join('\n').trim();
+        if (!bodyMd) {
+          for (let k = runStart; k < i; k++) out.push(lines[k]);
+          continue;
+        }
+
+        const cardHtml = buildThinkingCardHtml(bodyMd, {}, placeholders);
+        out.push('');
+        out.push(pushDetailsCard(cardHtml, placeholders.detailsPlaceholders).trim());
+        out.push('');
+        continue;
+      }
+
+      const bodyLines = [];
+      if (headerInfo.inlineBody) {
+        bodyLines.push(headerInfo.inlineBody);
+      }
+      for (let k = firstIdx + 1; k < strippedLines.length; k++) {
+        bodyLines.push(strippedLines[k]);
+      }
+
+      // Handle exporters that insert a single blank line between a standalone "> **Thought for 12s**"
+      // header line and the following "> ..." body blockquote.
+      if (bodyLines.join('\n').trim().length === 0) {
+        let look = i;
+        let blankSkipped = 0;
+        while (look < lines.length && lines[look].trim() === '' && blankSkipped < 2) {
+          look++;
+          blankSkipped++;
+        }
+        if (look < lines.length && bqLineRe.test(lines[look])) {
+          while (look < lines.length && bqLineRe.test(lines[look])) {
+            const m = lines[look].match(bqLineRe);
+            bodyLines.push(m[1]);
+            look++;
+          }
+          i = look;
+        }
+      }
+
+      const bodyMd = bodyLines.join('\n').trim();
+      if (!bodyMd) {
+        // Empty thinking blockquote with no body — leave untouched
+        for (let k = runStart; k < i; k++) out.push(lines[k]);
+        continue;
+      }
+
+      const cardHtml = buildThinkingCardHtml(
+        bodyMd,
+        { label: headerInfo.label, duration: headerInfo.duration },
+        placeholders
+      );
+      out.push('');
+      out.push(pushDetailsCard(cardHtml, placeholders.detailsPlaceholders).trim());
+      out.push('');
+    }
+
+    return out.join('\n');
+  }
+
+  /**
+   * Detects heading-style and standalone bold/bracket-label thinking sections.
+   */
+  function processHeadingAndBoldThinking(text, placeholders) {
+    const lines = text.split('\n');
+    const out = [];
+    const headingRe = /^(#{1,6})\s+(.+?)\s*$/;
+    const standaloneBoldRe = /^(?:[💭🧠🤔💡✨✦]+\s*)?(?:\*\*|__|【)([^\n]+?)(?:\*\*|__|】)[:：]?\s*$/;
+
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+
+      // 1. Heading-style thinking section
+      const hMatch = line.match(headingRe);
+      if (hMatch) {
+        const level = hMatch[1].length;
+        const headingContent = hMatch[2].replace(/\s*#+\s*$/, '').trim();
+        const headerInfo = parseThinkingHeaderLine(headingContent, false);
+        if (headerInfo) {
+          let j = i + 1;
+          while (j < lines.length) {
+            const nextLine = lines[j];
+            const nextH = nextLine.match(headingRe);
+            if (nextH && nextH[1].length <= level) break;
+            if (isDividerLine(nextLine)) break;
+            if (isExplicitAnswerMarker(nextLine)) break;
+            j++;
+          }
+          const bodyMd = lines.slice(i + 1, j).join('\n').trim();
+          if (bodyMd.length > 0) {
+            const cardHtml = buildThinkingCardHtml(
+              bodyMd,
+              { label: headerInfo.label, duration: headerInfo.duration },
+              placeholders
+            );
+            out.push('');
+            out.push(pushDetailsCard(cardHtml, placeholders.detailsPlaceholders).trim());
+            out.push('');
+            i = j;
+            continue;
+          }
+        }
+      }
+
+      // 2. Standalone bold / 【...】 thinking label (conservative: requires explicit boundary)
+      if (standaloneBoldRe.test(line.trim())) {
+        const headerInfo = parseThinkingHeaderLine(line.trim(), false);
+        if (headerInfo) {
+          let j = i + 1;
+          let foundBoundary = false;
+          while (j < lines.length) {
+            const nextLine = lines[j];
+            if (isDividerLine(nextLine) || isExplicitAnswerMarker(nextLine) || headingRe.test(nextLine)) {
+              foundBoundary = true;
+              break;
+            }
+            j++;
+          }
+          if (foundBoundary) {
+            const bodyMd = lines.slice(i + 1, j).join('\n').trim();
+            if (bodyMd.length > 0) {
+              const cardHtml = buildThinkingCardHtml(
+                bodyMd,
+                { label: headerInfo.label, duration: headerInfo.duration },
+                placeholders
+              );
+              out.push('');
+              out.push(pushDetailsCard(cardHtml, placeholders.detailsPlaceholders).trim());
+              out.push('');
+              i = j;
+              continue;
+            }
+          }
+        }
+      }
+
+      out.push(line);
+      i++;
+    }
+
+    return out.join('\n');
+  }
+
+  // Preprocess all thinking formats, <details>, and optional math extraction before markdown-it
   function preprocessMarkdown(raw) {
     const mathPlaceholders = [];
     const codePlaceholders = [];
+    const inlineCodePlaceholders = [];
     const detailsPlaceholders = [];
+    const placeholders = {
+      codePlaceholders,
+      inlineCodePlaceholders,
+      detailsPlaceholders
+    };
 
     // Normalize line endings first
-    let text = (raw || '').replace(/\r\n/g, '\n');
+    let text = (raw || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
 
-    // 1. Temporarily protect fenced code blocks so math/think/details regexes never corrupt code samples
-    text = text.replace(/(^|\n)(```[\s\S]*?\n```|~~~[\s\S]*?\n~~~)/g, function (m, lead, block) {
-      const id = `@@CODEBLOCK_${codePlaceholders.length}@@`;
-      codePlaceholders.push(block);
-      return lead + id;
-    });
+    // 1. Protect fenced code blocks (and convert fenced thinking blocks directly to thinking cards)
+    text = processFencedBlocks(text, placeholders);
 
-    // 2. Convert <think>...</think> and <thinking>...</thinking> into reliable collapsible cards
-    const openAttr = renderOptions.defaultFoldThinking ? '' : ' open';
-    text = text.replace(/<(?:think|thinking)>([\s\S]*?)<\/(?:think|thinking)>/gi, function (_, inner) {
-      const trimmed = inner.trim();
-      const charCount = trimmed.length;
-      const summaryLabel = uiText(`思考过程 · ${charCount} 字`, `Thinking · ${charCount} chars`);
-      const renderedInner = renderInnerRichMarkdown(trimmed);
-      const html = `<details class="thinking-card"${openAttr}><summary>${escapeHtml(summaryLabel)}</summary><div class="thinking-body">${renderedInner}</div></details>`;
-      const id = `@@DETAILSCARD_${detailsPlaceholders.length}@@`;
-      detailsPlaceholders.push(html);
-      return `\n\n${id}\n\n`;
-    });
+    // 1b. Protect inline backtick code spans so `<think>` or `$var` inside inline code is untouched
+    text = protectInlineCode(text, inlineCodePlaceholders);
 
-    // 3. Normalize existing <details>...</details> blocks so inner markdown renders and summary always works
+    // 2a. XML-like thinking tags (with or without attributes, case-insensitive, multiline)
+    text = text.replace(
+      /<(think|thinking|thought|reasoning|antThinking|reason)\b([^>]*)>([\s\S]*?)<\/\1\s*>/gi,
+      function (full, tagName, attrs, inner) {
+        if (/\/\s*$/.test(attrs || '')) return full; // self-closing empty tag
+        const meta = extractAttrMetadata(attrs);
+        const cardHtml = buildThinkingCardHtml(inner, { label: meta.label, duration: meta.duration }, placeholders);
+        return pushDetailsCard(cardHtml, detailsPlaceholders);
+      }
+    );
+
+    // 2b. HTML-entity escaped thinking tags (&lt;think&gt;...&lt;/think&gt;)
+    text = text.replace(
+      /&lt;(think|thinking|thought|reasoning|antThinking|reason)\b((?:(?!&gt;)[^<\n])*)&gt;([\s\S]*?)&lt;\/\1\s*&gt;/gi,
+      function (full, tagName, attrs, inner) {
+        if (/\/\s*$/.test(attrs || '')) return full;
+        const meta = extractAttrMetadata(attrs);
+        const cardHtml = buildThinkingCardHtml(inner, { label: meta.label, duration: meta.duration }, placeholders);
+        return pushDetailsCard(cardHtml, detailsPlaceholders);
+      }
+    );
+
+    // 2c. Gracefully handle unclosed <think>...</think> ONLY when clearly terminated by divider, heading, or answer header
+    text = text.replace(
+      /(^|\n)<(think|thinking|thought|reasoning|antThinking|reason)\b([^>]*)>\s*\n([\s\S]+?)(?=\n(?:[ \t]{0,3}(?:---+|\*\*\*+|___+)[ \t]*(?:\n|$)|#{1,6}\s|(?:\*\*|__|【)?(?:最终)?(?:正式回答|回答|回复|答案|Answer|Final\s+Answer|Response)(?:\*\*|__|】)?[:：]?\s*(?:\n|$)))/gi,
+      function (full, lead, tagName, attrs, inner) {
+        if (/\/\s*$/.test(attrs || '')) return full;
+        if (/<\/(?:think|thinking|thought|reasoning|antThinking|reason)\s*>/i.test(inner)) return full;
+        const meta = extractAttrMetadata(attrs);
+        const cardHtml = buildThinkingCardHtml(inner, { label: meta.label, duration: meta.duration }, placeholders);
+        return lead + pushDetailsCard(cardHtml, detailsPlaceholders);
+      }
+    );
+
+    // 3. Existing <details ...>...</details> blocks (preserve <summary>, respect open or defaultFoldThinking)
     text = text.replace(/<details(\s[^>]*)?>([\s\S]*?)<\/details>/gi, function (_, attrs, inner) {
       const attrStr = attrs || '';
       const hasOpen = /\bopen\b/i.test(attrStr);
@@ -197,15 +833,23 @@
         if (cleanedSummary) summaryText = cleanedSummary;
         bodyMd = bodyMd.replace(summaryMatch[0], '');
       }
-      const renderedInner = renderInnerRichMarkdown(bodyMd.trim());
-      const keepOpen = hasOpen ? ' open' : '';
-      const html = `<details class="thinking-card"${keepOpen}><summary>${escapeHtml(summaryText)}</summary><div class="thinking-body">${renderedInner}</div></details>`;
-      const id = `@@DETAILSCARD_${detailsPlaceholders.length}@@`;
-      detailsPlaceholders.push(html);
-      return `\n\n${id}\n\n`;
+      const isThinking = isThinkingSummaryText(summaryText);
+      const collapsed = hasOpen ? false : (isThinking ? !!renderOptions.defaultFoldThinking : true);
+      const cardHtml = buildThinkingCardHtml(
+        bodyMd,
+        { label: summaryText, collapsed: collapsed, preserveExactSummary: true },
+        placeholders
+      );
+      return pushDetailsCard(cardHtml, detailsPlaceholders);
     });
 
-    // 4. Extract LaTeX math only when enabled
+    // 4. Blockquote-style thinking blocks (DeepSeek, Doubao, Yuanbao, Kimi, Cherry Studio, etc.)
+    text = processBlockquoteThinking(text, placeholders);
+
+    // 5. Heading-style & standalone bold/bracket-label thinking sections
+    text = processHeadingAndBoldThinking(text, placeholders);
+
+    // 6. Extract LaTeX math only when enabled
     if (renderOptions.enableLatex) {
       text = text.replace(/\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]/g, function (_, g1, g2) {
         const expr = (g1 !== undefined ? g1 : g2).trim();
@@ -223,19 +867,31 @@
       });
     }
 
-    // Restore code blocks
-    text = text.replace(/@@CODEBLOCK_(\d+)@@/g, function (_, idx) {
-      return codePlaceholders[Number(idx)] || '';
-    });
+    // 7. Restore inline code & fenced code blocks
+    text = restoreCodePlaceholders(text, codePlaceholders, inlineCodePlaceholders);
 
     return { text, mathPlaceholders, detailsPlaceholders };
   }
 
-  function renderInnerRichMarkdown(rawInner) {
+  function renderInnerRichMarkdown(rawInner, outerPlaceholders) {
     if (!rawInner) return '';
-    // Restore code blocks if placeholder slipped inside, or render directly with math
     const innerMath = [];
+    const innerFences = [];
+    const innerInline = [];
     let t = rawInner;
+
+    // Protect inner fenced blocks & inline code before inner LaTeX extraction
+    t = t.replace(/(^|\n)([ \t]{0,3}(?:`{3,}|~{3,})[\s\S]*?\n[ \t]{0,3}(?:`{3,}|~{3,})[ \t]*)(?=\n|$)/g, function (m, lead, block) {
+      const id = `@@IFENCE_${innerFences.length}@@`;
+      innerFences.push(block);
+      return lead + id;
+    });
+    t = t.replace(/(`+)([^`\n]+?)\1/g, function (full) {
+      const id = `@@IINLINE_${innerInline.length}@@`;
+      innerInline.push(full);
+      return id;
+    });
+
     if (renderOptions.enableLatex) {
       t = t.replace(/\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]/g, function (_, g1, g2) {
         const expr = (g1 !== undefined ? g1 : g2).trim();
@@ -251,7 +907,21 @@
         return id;
       });
     }
+
+    t = t.replace(/@@IINLINE_(\d+)@@/g, function (_, idx) {
+      return innerInline[Number(idx)] || '';
+    });
+    t = t.replace(/@@IFENCE_(\d+)@@/g, function (_, idx) {
+      return innerFences[Number(idx)] || '';
+    });
+
     let rendered = md.render(t);
+    if (outerPlaceholders && outerPlaceholders.detailsPlaceholders && outerPlaceholders.detailsPlaceholders.length > 0) {
+      rendered = rendered.replace(/<p>\s*@@DETAILSCARD_(\d+)@@\s*<\/p>|@@DETAILSCARD_(\d+)@@/g, function (_, i1, i2) {
+        const idx = Number(i1 !== undefined ? i1 : i2);
+        return outerPlaceholders.detailsPlaceholders[idx] || '';
+      });
+    }
     if (innerMath.length > 0) {
       rendered = rendered.replace(/@@IMATH([BI])_(\d+)@@/g, function (_, kind, idxStr) {
         const item = innerMath[Number(idxStr)];
@@ -281,7 +951,7 @@
 
   function hydratePlaceholders(html, mathPlaceholders, detailsPlaceholders) {
     let out = html;
-    // Replace details placeholders (strip wrapping <p>...</p> that markdown-it adds around standalone placeholder lines)
+    // Replace thinking/details placeholders (strip wrapping <p>...</p> added around standalone placeholder lines)
     out = out.replace(/<p>\s*@@DETAILSCARD_(\d+)@@\s*<\/p>|@@DETAILSCARD_(\d+)@@/g, function (_, i1, i2) {
       const idx = Number(i1 !== undefined ? i1 : i2);
       return detailsPlaceholders[idx] || '';
@@ -309,9 +979,8 @@
   }
 
   /**
-   * True hierarchical H1..H6 section nesting:
-   * Clicking # H1 collapses all nested ## H2, ### H3, paragraphs, code, and tables under it
-   * until the next # H1 — never collapsing just a blank whitespace line.
+   * True hierarchical H1..H6 section nesting with smooth CSS-grid folding wrapper:
+   * <div class="section-body-wrap"><div class="section-body">...</div></div>
    */
   function structureSectionsAndToc() {
     tocItems = [];
@@ -353,11 +1022,14 @@
           node.appendChild(pill);
         }
 
+        const bodyWrap = document.createElement('div');
+        bodyWrap.className = 'section-body-wrap';
         const bodyDiv = document.createElement('div');
         bodyDiv.className = 'section-body';
+        bodyWrap.appendChild(bodyDiv);
 
         section.appendChild(node);
-        section.appendChild(bodyDiv);
+        section.appendChild(bodyWrap);
 
         if (stack.length > 0) {
           stack[stack.length - 1].body.appendChild(section);
@@ -378,11 +1050,12 @@
     root.innerHTML = '';
     root.appendChild(fragment);
 
-    // Wire fold toggles ONLY on sections that actually contain meaningful content (ignoring whitespace-only text)
+    // Wire fold toggles ONLY on sections that actually contain meaningful content
     root.querySelectorAll('.md-section').forEach(function (section) {
       const heading = section.querySelector(':scope > .section-heading');
-      const body = section.querySelector(':scope > .section-body');
-      if (!heading || !body) return;
+      const bodyWrap = section.querySelector(':scope > .section-body-wrap');
+      const body = bodyWrap ? bodyWrap.querySelector(':scope > .section-body') : null;
+      if (!heading || !bodyWrap || !body) return;
 
       const hasContent = Array.from(body.childNodes).some(function (child) {
         if (child.nodeType === 1) return true;
@@ -391,7 +1064,7 @@
       });
 
       if (!hasContent) {
-        body.remove();
+        bodyWrap.remove();
         heading.classList.add('non-foldable');
         return;
       }
@@ -412,16 +1085,72 @@
       });
     });
 
-    // Ensure <details> summary clicks never accidentally bubble to parent foldable headings
-    root.querySelectorAll('details.thinking-card').forEach(function (detailsEl) {
-      detailsEl.addEventListener('click', function (ev) {
-        ev.stopPropagation();
-      });
-    });
-
     if (window.AndroidBridge && window.AndroidBridge.onTocReady) {
       window.AndroidBridge.onTocReady(JSON.stringify(tocItems), hasRoles);
     }
+  }
+
+  /**
+   * Wire smooth collapsible thinking cards (.thinking-card > .thinking-header).
+   */
+  function bindThinkingCards() {
+    root.querySelectorAll('.thinking-card[data-thinking-card="1"]').forEach(function (card) {
+      const header = card.querySelector(':scope > .thinking-header');
+      if (!header) return;
+      header.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        const isCollapsed = card.classList.toggle('collapsed');
+        header.setAttribute('aria-expanded', isCollapsed ? 'false' : 'true');
+        const hint = header.querySelector('.thinking-hint');
+        if (hint) {
+          hint.textContent = isCollapsed ? uiText('展开', 'Show') : uiText('收起', 'Hide');
+        }
+      });
+    });
+  }
+
+  /**
+   * Converts Markdown task list items ("[ ] ", "[x] ", "[X] ") into refined styled checkboxes.
+   */
+  function enhanceTaskLists() {
+    const taskRegex = /^(\s*)\[([ xX])\]([ \t]+|$)/;
+    root.querySelectorAll('li').forEach(function (li) {
+      if (li.closest('pre, code')) return;
+      let targetContainer = li;
+      let firstSignificant = null;
+      for (let c = li.firstChild; c; c = c.nextSibling) {
+        if (c.nodeType === 3 && !c.nodeValue.trim()) continue;
+        firstSignificant = c;
+        break;
+      }
+      if (!firstSignificant) return;
+      if (firstSignificant.nodeType === 1 && firstSignificant.tagName === 'P') {
+        targetContainer = firstSignificant;
+        firstSignificant = null;
+        for (let c = targetContainer.firstChild; c; c = c.nextSibling) {
+          if (c.nodeType === 3 && !c.nodeValue.trim()) continue;
+          firstSignificant = c;
+          break;
+        }
+      }
+      if (!firstSignificant || firstSignificant.nodeType !== 3) return;
+      const match = firstSignificant.nodeValue.match(taskRegex);
+      if (!match) return;
+
+      const isChecked = match[2].toLowerCase() === 'x';
+      firstSignificant.nodeValue = firstSignificant.nodeValue.slice(match[0].length);
+
+      li.classList.add('task-list-item');
+      if (isChecked) li.classList.add('is-checked');
+      if (li.parentElement && (li.parentElement.tagName === 'UL' || li.parentElement.tagName === 'OL')) {
+        li.parentElement.classList.add('contains-task-list');
+      }
+
+      const checkbox = document.createElement('span');
+      checkbox.className = 'task-checkbox';
+      checkbox.setAttribute('aria-hidden', 'true');
+      targetContainer.insertBefore(checkbox, firstSignificant);
+    });
   }
 
   /**
@@ -436,7 +1165,7 @@
         if (!/[“「『"]/.test(node.nodeValue)) return NodeFilter.FILTER_SKIP;
         if (
           node.parentElement &&
-          node.parentElement.closest('pre, code, script, style, .katex, .mermaid-card, mark, .code-header, .fold-toggle, .role-pill, button, a, summary')
+          node.parentElement.closest('pre, code, script, style, .katex, .mermaid-card, mark, .code-header, .fold-toggle, .role-pill, .thinking-header, button, a, summary')
         ) {
           return NodeFilter.FILTER_REJECT;
         }
@@ -475,6 +1204,82 @@
     }
   }
 
+  function touchDistance(t0, t1) {
+    const dx = t1.clientX - t0.clientX;
+    const dy = t1.clientY - t0.clientY;
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+
+  function bindCodeZoomForCard(card) {
+    const pre = card.querySelector('pre');
+    if (pre && !pre.dataset.zoomBound) {
+      pre.dataset.zoomBound = '1';
+      let pinchActive = false;
+      let startDist = 0;
+      let startScale = 1.0;
+
+      pre.addEventListener('touchstart', function (ev) {
+        if (ev.touches.length === 2) {
+          const dist = touchDistance(ev.touches[0], ev.touches[1]);
+          if (dist > 4) {
+            pinchActive = true;
+            isPinchingCode = true;
+            startDist = dist;
+            startScale = currentCodeFontScale;
+            ev.preventDefault();
+            ev.stopPropagation();
+            showCodeZoomToast(startScale, 0);
+          }
+        }
+      }, { passive: false });
+
+      pre.addEventListener('touchmove', function (ev) {
+        if (pinchActive && ev.touches.length === 2) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          const dist = touchDistance(ev.touches[0], ev.touches[1]);
+          if (startDist > 0) {
+            const ratio = dist / startDist;
+            const nextScale = Math.min(CODE_SCALE_MAX, Math.max(CODE_SCALE_MIN, startScale * ratio));
+            applyCodeFontScale(nextScale, false, true);
+            showCodeZoomToast(nextScale, 0);
+          }
+        }
+      }, { passive: false });
+
+      function endPinch(ev) {
+        if (pinchActive && ev.touches.length < 2) {
+          pinchActive = false;
+          isPinchingCode = false;
+          const snapped = clampCodeScale(currentCodeFontScale, false);
+          applyCodeFontScale(snapped, true, false);
+          showCodeZoomToast(snapped, 900);
+        }
+      }
+
+      pre.addEventListener('touchend', endPinch, { passive: true });
+      pre.addEventListener('touchcancel', endPinch, { passive: true });
+      pre.addEventListener('scroll', function () { updateCodeScrollFade(card); }, { passive: true });
+      requestAnimationFrame(function () { updateCodeScrollFade(card); });
+    }
+
+    const zoomBtn = card.querySelector('.code-zoom-btn');
+    if (zoomBtn && !zoomBtn.dataset.zoomBound) {
+      zoomBtn.dataset.zoomBound = '1';
+      zoomBtn.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        applyCodeFontScale(1.0, true, false);
+        showCodeZoomToast(1.0, 900);
+      });
+    }
+  }
+
+  function bindCodeBlockZoom() {
+    root.querySelectorAll('.code-card').forEach(function (card) {
+      bindCodeZoomForCard(card);
+    });
+  }
+
   async function renderMermaidDiagrams() {
     if (!renderOptions.enableMermaid || !window.mermaid) return;
     try {
@@ -502,7 +1307,14 @@
         });
       } catch (err) {
         card.className = 'code-card';
-        card.innerHTML = `<div class="code-header"><span class="code-lang">MERMAID (FALLBACK)</span></div><pre><code>${escapeHtml(src)}</code></pre>`;
+        card.innerHTML =
+          `<div class="code-header">` +
+            `<span class="code-lang">MERMAID (FALLBACK)</span>` +
+            `<div class="code-actions"><button class="code-zoom-btn" type="button" style="display:none">100%</button></div>` +
+          `</div>` +
+          `<div class="code-scroll-wrap"><pre><code>${escapeHtml(src)}</code></pre></div>`;
+        bindCodeZoomForCard(card);
+        updateCodeZoomButtons(currentCodeFontScale);
       }
     }
   }
@@ -519,7 +1331,7 @@
     const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
       acceptNode: function (node) {
         if (!node.nodeValue || !node.nodeValue.includes(needle)) return NodeFilter.FILTER_SKIP;
-        if (node.parentElement && node.parentElement.closest('pre, code, script, style, .katex, .mermaid-card')) {
+        if (node.parentElement && node.parentElement.closest('pre, code, script, style, .katex, .mermaid-card, .thinking-header')) {
           return NodeFilter.FILTER_REJECT;
         }
         return NodeFilter.FILTER_ACCEPT;
@@ -624,12 +1436,33 @@
     }
     currentFindIdx = (index + findMatches.length) % findMatches.length;
     const target = findMatches[currentFindIdx];
+
     // Expand any collapsed ancestor section so the matched highlight is always visible
     let ancestor = target.closest('.md-section');
     while (ancestor) {
       ancestor.classList.remove('collapsed');
       ancestor = ancestor.parentElement ? ancestor.parentElement.closest('.md-section') : null;
     }
+
+    // Expand any collapsed ancestor thinking card when a search match is inside it
+    let thinkingAncestor = target.closest('.thinking-card');
+    while (thinkingAncestor) {
+      if (thinkingAncestor.classList.contains('collapsed')) {
+        thinkingAncestor.classList.remove('collapsed');
+        const header = thinkingAncestor.querySelector(':scope > .thinking-header');
+        if (header) {
+          header.setAttribute('aria-expanded', 'true');
+          const hint = header.querySelector('.thinking-hint');
+          if (hint) {
+            hint.textContent = uiText('收起', 'Hide');
+          }
+        }
+      }
+      thinkingAncestor = thinkingAncestor.parentElement
+        ? thinkingAncestor.parentElement.closest('.thinking-card')
+        : null;
+    }
+
     target.className = 'find-current';
     target.scrollIntoView({ behavior: 'smooth', block: 'center' });
     if (window.AndroidBridge && window.AndroidBridge.onFindResult) {
@@ -658,11 +1491,24 @@
     applyOptions: function (optionsJson) {
       try {
         const next = typeof optionsJson === 'string' ? JSON.parse(optionsJson) : optionsJson;
-        renderOptions = Object.assign({}, renderOptions, next || {});
+        if (next && typeof next === 'object') {
+          Object.keys(next).forEach(function (k) {
+            if (next[k] !== undefined) {
+              renderOptions[k] = next[k];
+            }
+          });
+        }
         document.body.classList.toggle('code-wrap-lines', !!renderOptions.codeWrapLines);
+        if (!isPinchingCode && next && typeof next.codeFontScale === 'number') {
+          applyCodeFontScale(next.codeFontScale, false, false);
+        }
       } catch (e) {
         // ignore invalid options payload
       }
+    },
+
+    setCodeFontScale: function (scale) {
+      applyCodeFontScale(scale, false, false);
     },
 
     render: function (markdownText, annotationsJson, initialProgress) {
@@ -680,8 +1526,12 @@
       const rawHtml = md.render(pre.text);
       root.innerHTML = hydratePlaceholders(rawHtml, pre.mathPlaceholders, pre.detailsPlaceholders);
       structureSectionsAndToc();
+      enhanceTaskLists();
+      bindThinkingCards();
       applyQuoteHighlighting();
       bindCopyButtons();
+      bindCodeBlockZoom();
+      applyCodeFontScale(renderOptions.codeFontScale, false, false);
       applyAnnotations(cachedAnnotations);
       renderMermaidDiagrams();
 

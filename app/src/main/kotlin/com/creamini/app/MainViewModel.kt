@@ -10,6 +10,7 @@ import com.creamini.core.data.markdown.RichDocConverter
 import com.creamini.core.data.media.MediaStorageManager
 import com.creamini.core.data.prefs.PreferencesRepository
 import com.creamini.core.data.reminder.ReminderScheduler
+import com.creamini.core.data.repo.CalendarRepository
 import com.creamini.core.data.repo.NoteRepository
 import com.creamini.core.data.repo.TodoRepository
 import com.creamini.core.data.security.SecurityManager
@@ -36,12 +37,24 @@ import java.time.LocalDate
 import java.time.ZoneId
 import javax.inject.Inject
 
+data class DailyActivityPoint(
+    val date: LocalDate,
+    val count: Int
+)
+
 data class AppInspirationStats(
     val totalMemos: Int = 0,
+    val starredMemos: Int = 0,
     val totalAiChats: Int = 0,
+    val totalAnnotations: Int = 0,
     val completedTodos: Int = 0,
     val activeTodos: Int = 0,
-    val streakDays: Int = 0
+    val totalEvents: Int = 0,
+    val totalCharacters: Int = 0,
+    val activeDaysTotal: Int = 0,
+    val streakDays: Int = 0,
+    val last7DaysActivity: List<DailyActivityPoint> = emptyList(),
+    val topAiModels: List<Pair<String, Int>> = emptyList()
 )
 
 sealed interface AppNavCommand {
@@ -62,6 +75,7 @@ class MainViewModel @Inject constructor(
     val reminderScheduler: ReminderScheduler,
     private val noteRepository: NoteRepository,
     private val todoRepository: TodoRepository,
+    private val calendarRepository: CalendarRepository,
     private val mediaStorage: MediaStorageManager
 ) : ViewModel() {
 
@@ -74,23 +88,47 @@ class MainViewModel @Inject constructor(
     val inspirationStats: StateFlow<AppInspirationStats> = combine(
         noteRepository.observeMemos(),
         noteRepository.observeAiChats(),
-        todoRepository.observeTodos()
-    ) { memos, chats, todos ->
+        noteRepository.observeTotalAnnotationCount(),
+        todoRepository.observeTodos(),
+        calendarRepository.observeEvents()
+    ) { memos, chats, totalAnnotations, todos, events ->
         val zone = ZoneId.systemDefault()
-        val activeDates = buildSet {
-            memos.forEach {
-                add(Instant.ofEpochMilli(it.updatedAt).atZone(zone).toLocalDate())
-                add(Instant.ofEpochMilli(it.createdAt).atZone(zone).toLocalDate())
-            }
-            chats.forEach {
-                add(Instant.ofEpochMilli(it.updatedAt).atZone(zone).toLocalDate())
-            }
-            todos.filter { it.isCompleted && it.completedAtMillis != null }.forEach {
-                add(Instant.ofEpochMilli(it.completedAtMillis!!).atZone(zone).toLocalDate())
+        val today = LocalDate.now(zone)
+        val activeDates = mutableSetOf<LocalDate>()
+        val dailyCounts = mutableMapOf<LocalDate, Int>()
+
+        fun recordDate(date: LocalDate) {
+            activeDates.add(date)
+            dailyCounts[date] = (dailyCounts[date] ?: 0) + 1
+        }
+
+        memos.forEach { memo ->
+            val createdDate = Instant.ofEpochMilli(memo.createdAt).atZone(zone).toLocalDate()
+            val updatedDate = Instant.ofEpochMilli(memo.updatedAt).atZone(zone).toLocalDate()
+            recordDate(createdDate)
+            if (updatedDate != createdDate) {
+                recordDate(updatedDate)
             }
         }
+        chats.forEach { chat ->
+            val createdDate = Instant.ofEpochMilli(chat.createdAt).atZone(zone).toLocalDate()
+            val updatedDate = Instant.ofEpochMilli(chat.updatedAt).atZone(zone).toLocalDate()
+            recordDate(createdDate)
+            if (updatedDate != createdDate) {
+                recordDate(updatedDate)
+            }
+        }
+        todos.filter { it.isCompleted && it.completedAtMillis != null }.forEach { todo ->
+            val doneDate = Instant.ofEpochMilli(todo.completedAtMillis!!).atZone(zone).toLocalDate()
+            recordDate(doneDate)
+        }
+        events.forEach { event ->
+            val createdDate = Instant.ofEpochMilli(event.createdAt).atZone(zone).toLocalDate()
+            recordDate(createdDate)
+        }
+
         var streak = 0
-        var cursor = LocalDate.now()
+        var cursor = today
         if (cursor !in activeDates && cursor.minusDays(1) in activeDates) {
             cursor = cursor.minusDays(1)
         }
@@ -98,12 +136,42 @@ class MainViewModel @Inject constructor(
             streak++
             cursor = cursor.minusDays(1)
         }
+
+        val last7Days = (6 downTo 0).map { offset ->
+            val date = today.minusDays(offset.toLong())
+            DailyActivityPoint(date = date, count = dailyCounts[date] ?: 0)
+        }
+
+        val totalCharacters = memos.sumOf { note ->
+            note.title.count { !it.isWhitespace() } + note.plainText.count { !it.isWhitespace() }
+        } + chats.sumOf { note ->
+            note.title.count { !it.isWhitespace() } + note.plainText.count { !it.isWhitespace() }
+        }
+
+        val topAiModels = chats
+            .groupingBy { it.aiModelTag?.trim()?.ifBlank { "Other" } ?: "Other" }
+            .eachCount()
+            .entries
+            .sortedWith(
+                compareByDescending<Map.Entry<String, Int>> { it.value }
+                    .thenBy { it.key.lowercase() }
+            )
+            .take(4)
+            .map { it.key to it.value }
+
         AppInspirationStats(
             totalMemos = memos.size,
+            starredMemos = memos.count { it.isStarred },
             totalAiChats = chats.size,
+            totalAnnotations = totalAnnotations,
             completedTodos = todos.count { it.isCompleted },
             activeTodos = todos.count { !it.isCompleted },
-            streakDays = streak
+            totalEvents = events.size,
+            totalCharacters = totalCharacters,
+            activeDaysTotal = activeDates.size,
+            streakDays = streak,
+            last7DaysActivity = last7Days,
+            topAiModels = topAiModels
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppInspirationStats())
 

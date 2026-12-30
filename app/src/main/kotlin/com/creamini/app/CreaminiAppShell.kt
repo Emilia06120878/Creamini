@@ -1,15 +1,26 @@
 package com.creamini.app
 
+import android.content.Context
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.keyframes
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
@@ -80,9 +91,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -245,10 +266,12 @@ fun CreaminiAppShell(
         var manualChangelogOpen by remember { mutableStateOf(false) }
         var autoChangelogDismissed by rememberSaveable { mutableStateOf(false) }
 
-        // Easter Egg bubble state
+        // Easter Egg bubble & confetti state
         var bubbleVisible by remember { mutableStateOf(false) }
         var bubbleText by remember { mutableStateOf("") }
         var bubbleNonce by remember { mutableIntStateOf(0) }
+        var confettiBurstId by remember { mutableIntStateOf(0) }
+        var creaminiTitleCenter by remember { mutableStateOf<Offset?>(null) }
 
         LaunchedEffect(bubbleNonce) {
             if (bubbleNonce > 0) {
@@ -370,23 +393,29 @@ fun CreaminiAppShell(
             prefs.bodyFontSizeSp,
             prefs.lineHeightMultiplier,
             prefs.highlightColorKey,
-            prefs.applyHighlightAsAppAccent
+            prefs.applyHighlightAsAppAccent,
+            prefs.markdownSettings.coloredHeadings,
+            prefs.markdownSettings.headingColors
         ) {
             toCssThemeVariables(
                 resolved = resolvedTheme,
                 bodyFontSizeSp = prefs.bodyFontSizeSp,
                 lineHeightMultiplier = prefs.lineHeightMultiplier,
                 highlightColorKey = prefs.highlightColorKey,
-                applyHighlightAsAppAccent = prefs.applyHighlightAsAppAccent
+                applyHighlightAsAppAccent = prefs.applyHighlightAsAppAccent,
+                coloredHeadings = prefs.markdownSettings.coloredHeadings,
+                customHeadingColors = prefs.markdownSettings.headingColors
             )
         }
 
         val onEasterSingleTap: () -> Unit = {
             mainViewModel.incrementEasterEggTap()
+            confettiBurstId++
             showHealingBubble()
         }
         val onEasterOpenDialog: () -> Unit = {
             mainViewModel.incrementEasterEggTap()
+            confettiBurstId++
             bubbleVisible = false
             inspirationOpen = true
         }
@@ -396,7 +425,75 @@ fun CreaminiAppShell(
                 NavHost(
                     navController = navController,
                     startDestination = startRoute,
-                    modifier = hostModifier
+                    modifier = hostModifier,
+                    enterTransition = {
+                        if (initialState.destination.route in ShellRoutes.topLevelRoutes &&
+                            targetState.destination.route in ShellRoutes.topLevelRoutes
+                        ) {
+                            fadeIn(animationSpec = tween(220)) +
+                                slideInVertically(animationSpec = tween(220), initialOffsetY = { 14 })
+                        } else {
+                            fadeIn(animationSpec = tween(240)) +
+                                slideInHorizontally(
+                                    animationSpec = spring(
+                                        dampingRatio = Spring.DampingRatioNoBouncy,
+                                        stiffness = Spring.StiffnessMediumLow
+                                    ),
+                                    initialOffsetX = { it }
+                                )
+                        }
+                    },
+                    exitTransition = {
+                        if (initialState.destination.route in ShellRoutes.topLevelRoutes &&
+                            targetState.destination.route in ShellRoutes.topLevelRoutes
+                        ) {
+                            fadeOut(animationSpec = tween(220)) +
+                                slideOutVertically(animationSpec = tween(220), targetOffsetY = { -14 })
+                        } else {
+                            fadeOut(animationSpec = tween(220)) +
+                                slideOutHorizontally(
+                                    animationSpec = spring(
+                                        dampingRatio = Spring.DampingRatioNoBouncy,
+                                        stiffness = Spring.StiffnessMediumLow
+                                    ),
+                                    targetOffsetX = { -it / 4 }
+                                )
+                        }
+                    },
+                    popEnterTransition = {
+                        if (initialState.destination.route in ShellRoutes.topLevelRoutes &&
+                            targetState.destination.route in ShellRoutes.topLevelRoutes
+                        ) {
+                            fadeIn(animationSpec = tween(220)) +
+                                slideInVertically(animationSpec = tween(220), initialOffsetY = { 14 })
+                        } else {
+                            fadeIn(animationSpec = tween(240)) +
+                                slideInHorizontally(
+                                    animationSpec = spring(
+                                        dampingRatio = Spring.DampingRatioNoBouncy,
+                                        stiffness = Spring.StiffnessMediumLow
+                                    ),
+                                    initialOffsetX = { -it / 4 }
+                                )
+                        }
+                    },
+                    popExitTransition = {
+                        if (initialState.destination.route in ShellRoutes.topLevelRoutes &&
+                            targetState.destination.route in ShellRoutes.topLevelRoutes
+                        ) {
+                            fadeOut(animationSpec = tween(220)) +
+                                slideOutVertically(animationSpec = tween(220), targetOffsetY = { -14 })
+                        } else {
+                            fadeOut(animationSpec = tween(220)) +
+                                slideOutHorizontally(
+                                    animationSpec = spring(
+                                        dampingRatio = Spring.DampingRatioNoBouncy,
+                                        stiffness = Spring.StiffnessMediumLow
+                                    ),
+                                    targetOffsetX = { it }
+                                )
+                        }
+                    }
                 ) {
                     composable(ShellRoutes.TAB_MEMO) {
                         MemoListScreen(
@@ -535,6 +632,7 @@ fun CreaminiAppShell(
                     onOpenTemplates = { showTemplatePicker = true },
                     onEasterSingleTap = onEasterSingleTap,
                     onEasterOpenDialog = onEasterOpenDialog,
+                    onTitleCenterPositioned = { creaminiTitleCenter = it },
                     content = navGraphContent
                 )
             } else {
@@ -561,11 +659,12 @@ fun CreaminiAppShell(
                     },
                     onEasterSingleTap = onEasterSingleTap,
                     onEasterOpenDialog = onEasterOpenDialog,
+                    onTitleCenterPositioned = { creaminiTitleCenter = it },
                     content = navGraphContent
                 )
             }
 
-            // Soft warm floating healing bubble below top bar (2.8s auto-dismiss)
+            // Soft warm floating healing bubble below top bar (100% opaque solidBg, 2.8s auto-dismiss)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -582,10 +681,10 @@ fun CreaminiAppShell(
                     Surface(
                         onClick = { bubbleVisible = false },
                         shape = RoundedCornerShape(24.dp),
-                        color = hl.softBg,
+                        color = hl.solidBg,
                         contentColor = hl.ink,
-                        shadowElevation = 8.dp,
-                        border = BorderStroke(1.dp, hl.border.copy(alpha = 0.45f))
+                        shadowElevation = 10.dp,
+                        border = BorderStroke(1.dp, hl.border.copy(alpha = 0.55f))
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
@@ -602,6 +701,17 @@ fun CreaminiAppShell(
                         }
                     }
                 }
+            }
+
+            // Lightweight non-interactive confetti overlay
+            val density = LocalDensity.current
+            val confettiOrigin = creaminiTitleCenter ?: with(density) { Offset(90.dp.toPx(), 48.dp.toPx()) }
+            Box(modifier = Modifier.fillMaxSize().zIndex(14f)) {
+                ConfettiBurstOverlay(
+                    burstId = confettiBurstId,
+                    origin = confettiOrigin,
+                    modifier = Modifier.fillMaxSize()
+                )
             }
 
             if (isAppLocked) {
@@ -708,8 +818,10 @@ fun CreaminiAppShell(
 private fun InteractiveCreaminiTitle(
     onSingleTap: () -> Unit,
     onOpenInspiration: () -> Unit,
+    onCenterPositioned: (Offset) -> Unit,
     compact: Boolean = false
 ) {
+    val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val scale = remember { Animatable(1f) }
     val scope = rememberCoroutineScope()
@@ -723,6 +835,9 @@ private fun InteractiveCreaminiTitle(
         color = MaterialTheme.colorScheme.onBackground,
         maxLines = 1,
         modifier = Modifier
+            .onGloballyPositioned { coords ->
+                if (coords.isAttached) onCenterPositioned(coords.boundsInRoot().center)
+            }
             .graphicsLayer {
                 scaleX = scale.value
                 scaleY = scale.value
@@ -745,6 +860,7 @@ private fun InteractiveCreaminiTitle(
                     val updated = recentTaps.filter { now - it <= 1200L } + now
                     if (updated.size >= 3) {
                         recentTaps = emptyList()
+                        performCrispVibration(context)
                         onOpenInspiration()
                     } else {
                         recentTaps = updated
@@ -753,11 +869,127 @@ private fun InteractiveCreaminiTitle(
                 },
                 onLongClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    performCrispVibration(context)
                     onOpenInspiration()
                 }
             )
             .padding(horizontal = 4.dp, vertical = 2.dp)
     )
+}
+
+private fun performCrispVibration(context: Context) {
+    runCatching {
+        val effect = VibrationEffect.createOneShot(45L, VibrationEffect.DEFAULT_AMPLITUDE)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val manager = context.getSystemService(VibratorManager::class.java)
+            manager?.defaultVibrator?.vibrate(effect)
+        } else {
+            @Suppress("DEPRECATION")
+            val vibrator = context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            if (vibrator?.hasVibrator() == true) vibrator.vibrate(effect)
+        }
+    }
+}
+
+private data class ConfettiParticle(
+    val vxDp: Float,
+    val vyDp: Float,
+    val sizeDp: Float,
+    val initialRotation: Float,
+    val spinDegPerSec: Float,
+    val shape: Int,
+    val color: Color
+)
+
+@Composable
+private fun ConfettiBurstOverlay(
+    burstId: Int,
+    origin: Offset,
+    modifier: Modifier = Modifier
+) {
+    if (burstId <= 0) return
+
+    val density = LocalDensity.current
+    val progress = remember { Animatable(0f) }
+    val palette = listOf(
+        Color(0xFFE7B84B), // warm gold
+        Color(0xFFBF7E45), // caramel
+        Color(0xFFF28BB4), // sakura pink
+        Color(0xFF7CCB92), // matcha green
+        Color(0xFF7EB2E6), // sky blue
+        Color(0xFFB298E6)  // lilac
+    )
+    val particles = remember(burstId, origin) {
+        val rng = kotlin.random.Random(burstId * 73856093L + origin.x.toLong() * 31L + origin.y.toLong())
+        List(32) { index ->
+            val angleRad = Math.toRadians((-90.0 + (rng.nextFloat() - 0.5f) * 210.0))
+            val speedDp = 240f + rng.nextFloat() * 360f
+            ConfettiParticle(
+                vxDp = (kotlin.math.cos(angleRad) * speedDp).toFloat(),
+                vyDp = (kotlin.math.sin(angleRad) * speedDp).toFloat(),
+                sizeDp = 4.5f + rng.nextFloat() * 4.5f,
+                initialRotation = rng.nextFloat() * 360f,
+                spinDegPerSec = (rng.nextFloat() - 0.5f) * 760f,
+                shape = index % 3,
+                color = palette[index % palette.size]
+            )
+        }
+    }
+
+    LaunchedEffect(burstId) {
+        progress.snapTo(0f)
+        progress.animateTo(1f, animationSpec = tween(durationMillis = 1450, easing = LinearEasing))
+    }
+
+    Canvas(modifier = modifier) {
+        val t = progress.value.coerceIn(0f, 1f)
+        if (t < 1f) {
+            val sec = t * 1.45f
+            val alpha = (1f - t * t).coerceIn(0f, 1f)
+            val d = density.density
+            val gravityPx = 880f * d
+
+            particles.forEach { p ->
+                // Air drag slows horizontal/outward velocity, gravity pulls downward
+                val x = origin.x + (p.vxDp * d) * sec * (1f - 0.32f * t)
+                val y = origin.y + (p.vyDp * d) * sec * (1f - 0.18f * t) + 0.5f * gravityPx * sec * sec
+                val rot = p.initialRotation + p.spinDegPerSec * sec
+                val r = p.sizeDp * d
+                val color = p.color.copy(alpha = alpha)
+                val center = Offset(x, y)
+
+                rotate(degrees = rot, pivot = center) {
+                    when (p.shape) {
+                        0 -> drawRoundRect(
+                            color = color,
+                            topLeft = Offset(x - r * 0.85f, y - r * 0.55f),
+                            size = Size(r * 1.7f, r * 1.1f),
+                            cornerRadius = CornerRadius(r * 0.2f, r * 0.2f)
+                        )
+
+                        1 -> drawCircle(
+                            color = color,
+                            radius = r * 0.7f,
+                            center = center
+                        )
+
+                        else -> {
+                            val starPath = Path()
+                            for (i in 0 until 8) {
+                                val angle = Math.toRadians((i * 45.0) - 90.0)
+                                val radius = if (i % 2 == 0) r * 1.15f else r * 0.42f
+                                val px = x + (kotlin.math.cos(angle) * radius).toFloat()
+                                val py = y + (kotlin.math.sin(angle) * radius).toFloat()
+                                if (i == 0) starPath.moveTo(px, py) else starPath.lineTo(px, py)
+                            }
+                            starPath.close()
+                            drawPath(path = starPath, color = color)
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -778,6 +1010,7 @@ private fun CompactShellScaffold(
     onOpenTemplates: () -> Unit,
     onEasterSingleTap: () -> Unit,
     onEasterOpenDialog: () -> Unit,
+    onTitleCenterPositioned: (Offset) -> Unit,
     content: @Composable (Modifier) -> Unit
 ) {
     Scaffold(
@@ -790,10 +1023,11 @@ private fun CompactShellScaffold(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             InteractiveCreaminiTitle(
                                 onSingleTap = onEasterSingleTap,
-                                onOpenInspiration = onEasterOpenDialog
+                                onOpenInspiration = onEasterOpenDialog,
+                                onCenterPositioned = onTitleCenterPositioned
                             )
                             if (currentTab != LaunchTab.MEMO) {
-                                Spacer(Modifier.width(8.dp))
+                                Spacer(Modifier.width(6.dp))
                                 HighlightedTextBadge(text = tabLabel(s, currentTab))
                             }
                         }
@@ -801,10 +1035,14 @@ private fun CompactShellScaffold(
                     actions = {
                         Box {
                             var showThemeMenu by remember { mutableStateOf(false) }
-                            IconButton(onClick = { showThemeMenu = true }) {
+                            IconButton(
+                                onClick = { showThemeMenu = true },
+                                modifier = Modifier.size(40.dp)
+                            ) {
                                 Icon(
                                     Icons.Default.Palette,
-                                    contentDescription = s.tr("快速切换主题", "Quick Theme Switch")
+                                    contentDescription = s.tr("快速切换主题", "Quick Theme Switch"),
+                                    modifier = Modifier.size(22.dp)
                                 )
                             }
                             ThemeQuickSwitchMenu(
@@ -814,15 +1052,37 @@ private fun CompactShellScaffold(
                                 onModeSelected = onThemeSelected
                             )
                         }
-                        IconButton(onClick = onOpenSearch) {
-                            Icon(Icons.Default.Search, contentDescription = s.search)
+                        IconButton(
+                            onClick = onOpenSearch,
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Search,
+                                contentDescription = s.search,
+                                modifier = Modifier.size(22.dp)
+                            )
                         }
-                        IconButton(onClick = onOpenVault) {
-                            Icon(Icons.Default.Lock, contentDescription = s.tr("私密空间", "Private Vault"))
+                        IconButton(
+                            onClick = onOpenVault,
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Lock,
+                                contentDescription = s.tr("私密空间", "Private Vault"),
+                                modifier = Modifier.size(22.dp)
+                            )
                         }
-                        IconButton(onClick = onOpenSettings) {
-                            Icon(Icons.Default.Settings, contentDescription = s.settings)
+                        IconButton(
+                            onClick = onOpenSettings,
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Settings,
+                                contentDescription = s.settings,
+                                modifier = Modifier.size(22.dp)
+                            )
                         }
+                        Spacer(Modifier.width(2.dp))
                     },
                     colors = TopAppBarDefaults.topAppBarColors(
                         containerColor = MaterialTheme.colorScheme.background,
@@ -938,6 +1198,7 @@ private fun MediumExpandedShell(
     onMainFabClick: () -> Unit,
     onEasterSingleTap: () -> Unit,
     onEasterOpenDialog: () -> Unit,
+    onTitleCenterPositioned: (Offset) -> Unit,
     content: @Composable (Modifier) -> Unit
 ) {
     Scaffold(
@@ -962,9 +1223,10 @@ private fun MediumExpandedShell(
                         InteractiveCreaminiTitle(
                             onSingleTap = onEasterSingleTap,
                             onOpenInspiration = onEasterOpenDialog,
+                            onCenterPositioned = onTitleCenterPositioned,
                             compact = true
                         )
-                        HighlightedTextBadge(text = "v0.1.1")
+                        HighlightedTextBadge(text = "v${BuildConfig.VERSION_NAME}")
                         SmallFloatingActionButton(
                             onClick = onMainFabClick,
                             containerColor = MaterialTheme.colorScheme.primaryContainer,

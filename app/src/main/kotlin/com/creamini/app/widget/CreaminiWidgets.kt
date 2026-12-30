@@ -73,11 +73,11 @@ private fun resolveWidgetPalette(prefs: AppPreferences, context: Context): Widge
     }
     return when (resolved) {
         "DARK" -> WidgetPalette(
-            bg = Color(0xFF121214),
-            surface = Color(0xFF1C1C1F),
+            bg = Color(0xFF131316),
+            surface = Color(0xFF1C1C21),
             text = Color(0xFFECEEF2),
-            muted = Color(0xFF9A9FA8),
-            primary = Color(0xFFD9A75A)
+            muted = Color(0xFF9B9FA9),
+            primary = Color(0xFFDFB16B)
         )
         "LIGHT" -> WidgetPalette(
             bg = Color(0xFFF7F8FA),
@@ -87,11 +87,11 @@ private fun resolveWidgetPalette(prefs: AppPreferences, context: Context): Widge
             primary = Color(0xFF4A6FA5)
         )
         else -> WidgetPalette(
-            bg = Color(0xFFFDF6DF),
-            surface = Color(0xFFFFFBEF),
-            text = Color(0xFF3A2E21),
-            muted = Color(0xFF7A6A56),
-            primary = Color(0xFFB8791E)
+            bg = Color(0xFFFAF6F0),
+            surface = Color(0xFFFFFEFA),
+            text = Color(0xFF2E2620),
+            muted = Color(0xFF7B6F63),
+            primary = Color(0xFFBF7E45)
         )
     }
 }

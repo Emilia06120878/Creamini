@@ -1103,6 +1103,157 @@ class CoreDataLogicTest {
     }
 
     // ---------------------------------------------------------------------------------------------
+    // v0.1.2: backward-compatible codeFontScale (missing in v0.1.1 payloads) + custom round-trip
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    fun markdownRenderSettings_v011PayloadWithoutCodeFontScale_defaultsTo1_andCustomScaleRoundTrips() {
+        // A v0.1.1 MarkdownRenderSettings JSON payload has no codeFontScale key at all.
+        val legacySettingsJson = """
+            {
+              "highlightQuotedText": true,
+              "codeWrapLines": true,
+              "showCodeLineNumbers": false,
+              "enableLatex": true,
+              "enableMermaid": false,
+              "defaultFoldThinking": true
+            }
+        """.trimIndent()
+        assertFalse(legacySettingsJson.contains("codeFontScale"))
+        val decodedSettings = prefsJson.decodeFromString<MarkdownRenderSettings>(legacySettingsJson)
+        assertEquals(1.0f, decodedSettings.codeFontScale, 0.0001f)
+        assertTrue(decodedSettings.highlightQuotedText)
+        assertTrue(decodedSettings.codeWrapLines)
+        assertFalse(decodedSettings.showCodeLineNumbers)
+        assertTrue(decodedSettings.enableLatex)
+        assertFalse(decodedSettings.enableMermaid)
+        assertTrue(decodedSettings.defaultFoldThinking)
+        assertEquals(
+            MarkdownRenderSettings(
+                highlightQuotedText = true,
+                codeWrapLines = true,
+                showCodeLineNumbers = false,
+                enableLatex = true,
+                enableMermaid = false,
+                defaultFoldThinking = true,
+                codeFontScale = 1.0f
+            ),
+            decodedSettings
+        )
+
+        // A v0.1.1 AppPreferences payload also lacks codeFontScale inside markdownSettings.
+        val legacyPrefsJson = """
+            {
+              "themeMode": "CREAM",
+              "language": "ZH",
+              "markdownSettings": {
+                "highlightQuotedText": false,
+                "codeWrapLines": true,
+                "showCodeLineNumbers": true,
+                "enableLatex": false,
+                "enableMermaid": true,
+                "defaultFoldThinking": false
+              },
+              "compressInsertedImages": false,
+              "prefsSchemaVersion": 2
+            }
+        """.trimIndent()
+        assertFalse(legacyPrefsJson.contains("codeFontScale"))
+        val decodedPrefs = prefsJson.decodeFromString<AppPreferences>(legacyPrefsJson)
+        assertEquals(1.0f, decodedPrefs.markdownSettings.codeFontScale, 0.0001f)
+        assertFalse(decodedPrefs.markdownSettings.highlightQuotedText)
+        assertTrue(decodedPrefs.markdownSettings.codeWrapLines)
+        assertTrue(decodedPrefs.markdownSettings.showCodeLineNumbers)
+        assertFalse(decodedPrefs.markdownSettings.enableLatex)
+        assertTrue(decodedPrefs.markdownSettings.enableMermaid)
+        assertFalse(decodedPrefs.markdownSettings.defaultFoldThinking)
+
+        // A custom codeFontScale (e.g. 1.25f from pinch-zoom) survives a settings round-trip.
+        val custom = MarkdownRenderSettings(
+            highlightQuotedText = false,
+            codeWrapLines = true,
+            showCodeLineNumbers = true,
+            enableLatex = false,
+            enableMermaid = false,
+            defaultFoldThinking = false,
+            codeFontScale = 1.25f
+        )
+        val settingsJson = prefsJson.encodeToString(custom)
+        assertTrue(settingsJson.contains("\"codeFontScale\":1.25"))
+        val roundTrippedSettings = prefsJson.decodeFromString<MarkdownRenderSettings>(settingsJson)
+        assertEquals(custom, roundTrippedSettings)
+        assertEquals(1.25f, roundTrippedSettings.codeFontScale, 0.0001f)
+
+        // ... and survives a full AppPreferences round-trip.
+        val prefsWithScale = AppPreferences(markdownSettings = custom)
+        val prefsJsonText = prefsJson.encodeToString(prefsWithScale)
+        assertTrue(prefsJsonText.contains("\"codeFontScale\":1.25"))
+        val roundTrippedPrefs = prefsJson.decodeFromString<AppPreferences>(prefsJsonText)
+        assertEquals(1.25f, roundTrippedPrefs.markdownSettings.codeFontScale, 0.0001f)
+        assertEquals(custom, roundTrippedPrefs.markdownSettings)
+    }
+
+    @Test
+    fun markdownRenderSettings_legacyPayloadWithoutBlockquoteThinkingAndHeadingColors_defaultsCleanlyAndRoundTrips() {
+        // v0.1.1 / early v0.1.2 JSON payload lacking treatBlockquoteAsThinking, coloredHeadings, and headingColors.
+        val legacySettingsJson = """
+            {
+              "highlightQuotedText": true,
+              "codeWrapLines": false,
+              "showCodeLineNumbers": true,
+              "enableLatex": true,
+              "enableMermaid": true,
+              "defaultFoldThinking": true,
+              "codeFontScale": 1.15
+            }
+        """.trimIndent()
+        assertFalse(legacySettingsJson.contains("treatBlockquoteAsThinking"))
+        assertFalse(legacySettingsJson.contains("coloredHeadings"))
+        assertFalse(legacySettingsJson.contains("headingColors"))
+
+        val decoded = prefsJson.decodeFromString<MarkdownRenderSettings>(legacySettingsJson)
+        assertTrue(decoded.treatBlockquoteAsThinking)
+        assertTrue(decoded.coloredHeadings)
+        assertEquals(emptyMap<Int, String>(), decoded.headingColors)
+        assertEquals(1.15f, decoded.codeFontScale, 0.0001f)
+        assertTrue(decoded.showCodeLineNumbers)
+
+        // Nested inside AppPreferences as well
+        val legacyPrefsJson = """
+            {
+              "themeMode": "DARK",
+              "markdownSettings": $legacySettingsJson,
+              "prefsSchemaVersion": 2
+            }
+        """.trimIndent()
+        val decodedPrefs = prefsJson.decodeFromString<AppPreferences>(legacyPrefsJson)
+        assertTrue(decodedPrefs.markdownSettings.treatBlockquoteAsThinking)
+        assertTrue(decodedPrefs.markdownSettings.coloredHeadings)
+        assertEquals(emptyMap<Int, String>(), decodedPrefs.markdownSettings.headingColors)
+
+        // Custom values round-trip cleanly (standalone and inside AppPreferences)
+        val custom = MarkdownRenderSettings(
+            treatBlockquoteAsThinking = false,
+            coloredHeadings = true,
+            headingColors = mapOf(1 to "#A85D2A", 2 to "#3B6E8C")
+        )
+        val encoded = prefsJson.encodeToString(custom)
+        assertTrue(encoded.contains("\"treatBlockquoteAsThinking\":false"))
+        assertTrue(encoded.contains("\"coloredHeadings\":true"))
+        assertTrue(encoded.contains("#A85D2A"))
+        assertTrue(encoded.contains("#3B6E8C"))
+        assertEquals(custom, prefsJson.decodeFromString<MarkdownRenderSettings>(encoded))
+
+        val prefsRoundTrip = prefsJson.decodeFromString<AppPreferences>(
+            prefsJson.encodeToString(AppPreferences(markdownSettings = custom))
+        )
+        assertEquals(custom, prefsRoundTrip.markdownSettings)
+        assertFalse(prefsRoundTrip.markdownSettings.treatBlockquoteAsThinking)
+        assertTrue(prefsRoundTrip.markdownSettings.coloredHeadings)
+        assertEquals(mapOf(1 to "#A85D2A", 2 to "#3B6E8C"), prefsRoundTrip.markdownSettings.headingColors)
+    }
+
+    // ---------------------------------------------------------------------------------------------
     // v0.1.1: reminder health diagnostics (Honor/Huawei ROM + battery whitelist)
     // ---------------------------------------------------------------------------------------------
 
