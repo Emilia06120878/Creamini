@@ -100,7 +100,12 @@ fun CreaminiTheme(
         highlightKey = highlightColorKey,
         applyAsAppAccent = applyHighlightAsAppAccent
     )
-    val activeHighlight = resolveHighlightPalette(highlightColorKey, resolved)
+    val quoteHighlight = resolveHighlightPalette(highlightColorKey, resolved)
+    val activeUiHighlight = resolveEffectiveUiHighlight(
+        highlightKey = highlightColorKey,
+        resolved = resolved,
+        applyHighlightAsAppAccent = applyHighlightAsAppAccent
+    )
     val baseExt = when (resolved) {
         ResolvedTheme.CREAM -> CreamExtendedColors
         ResolvedTheme.LIGHT -> LightExtendedColors
@@ -108,7 +113,9 @@ fun CreaminiTheme(
     }
     val targetExt = baseExt.copy(
         activeHighlightKey = highlightColorKey,
-        activeHighlight = activeHighlight
+        activeHighlight = activeUiHighlight,
+        quoteHighlight = quoteHighlight,
+        isHighlightSyncedToAppAccent = applyHighlightAsAppAccent
     )
 
     val primary by rememberAnimatedColor(targetScheme.primary)
@@ -157,22 +164,51 @@ fun CreaminiTheme(
     val elevatedSurface by rememberAnimatedColor(targetExt.surfaceElevated)
     val codeSurface by rememberAnimatedColor(targetExt.codeSurface)
     val codeBorder by rememberAnimatedColor(targetExt.codeBorder)
-    val animatedHlSoftBg by rememberAnimatedColor(activeHighlight.softBg)
-    val animatedHlBorder by rememberAnimatedColor(activeHighlight.border)
-    val animatedHlInk by rememberAnimatedColor(activeHighlight.ink)
-    val animatedHlSolidBg by rememberAnimatedColor(activeHighlight.solidBg)
-    val animatedHlQuoteInk by rememberAnimatedColor(activeHighlight.quoteInk)
+
+    val animatedUiSwatch by rememberAnimatedColor(activeUiHighlight.swatch)
+    val animatedUiSoftBg by rememberAnimatedColor(activeUiHighlight.softBg)
+    val animatedUiBorder by rememberAnimatedColor(activeUiHighlight.border)
+    val animatedUiInk by rememberAnimatedColor(activeUiHighlight.ink)
+    val animatedUiAccentPrimary by rememberAnimatedColor(activeUiHighlight.accentPrimary)
+    val animatedUiOnAccentPrimary by rememberAnimatedColor(activeUiHighlight.onAccentPrimary)
+    val animatedUiAccentContainer by rememberAnimatedColor(activeUiHighlight.accentContainer)
+    val animatedUiOnAccentContainer by rememberAnimatedColor(activeUiHighlight.onAccentContainer)
+    val animatedUiSolidBg by rememberAnimatedColor(activeUiHighlight.solidBg)
+
+    val animatedQuoteSwatch by rememberAnimatedColor(quoteHighlight.swatch)
+    val animatedQuoteSoftBg by rememberAnimatedColor(quoteHighlight.softBg)
+    val animatedQuoteBorder by rememberAnimatedColor(quoteHighlight.border)
+    val animatedQuoteInk by rememberAnimatedColor(quoteHighlight.ink)
+    val animatedQuoteSolidBg by rememberAnimatedColor(quoteHighlight.solidBg)
+    val animatedQuoteTextInk by rememberAnimatedColor(quoteHighlight.quoteInk)
+
+    val animatedActiveUiHighlight = activeUiHighlight.copy(
+        swatch = animatedUiSwatch,
+        softBg = animatedUiSoftBg,
+        border = animatedUiBorder,
+        ink = animatedUiInk,
+        accentPrimary = animatedUiAccentPrimary,
+        onAccentPrimary = animatedUiOnAccentPrimary,
+        accentContainer = animatedUiAccentContainer,
+        onAccentContainer = animatedUiOnAccentContainer,
+        solidBg = animatedUiSolidBg,
+        quoteInk = animatedQuoteTextInk
+    )
+    val animatedQuoteHighlight = quoteHighlight.copy(
+        swatch = animatedQuoteSwatch,
+        softBg = animatedQuoteSoftBg,
+        border = animatedQuoteBorder,
+        ink = animatedQuoteInk,
+        solidBg = animatedQuoteSolidBg,
+        quoteInk = animatedQuoteTextInk
+    )
     val animatedExt = targetExt.copy(
         surfaceElevated = elevatedSurface,
         codeSurface = codeSurface,
         codeBorder = codeBorder,
-        activeHighlight = activeHighlight.copy(
-            softBg = animatedHlSoftBg,
-            border = animatedHlBorder,
-            ink = animatedHlInk,
-            solidBg = animatedHlSolidBg,
-            quoteInk = animatedHlQuoteInk
-        )
+        activeHighlight = animatedActiveUiHighlight,
+        quoteHighlight = animatedQuoteHighlight,
+        isHighlightSyncedToAppAccent = applyHighlightAsAppAccent
     )
 
     val typography = remember(fontPreset, customFontFilePath, bodyFontSizeSp, lineHeightMultiplier) {

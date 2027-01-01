@@ -62,6 +62,18 @@ html, body {
   padding: 16px 18px 88px 18px;
   max-width: 860px;
   margin: 0 auto;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+button,
+.code-header,
+.code-ln,
+.fold-toggle,
+.thinking-header,
+.role-pill {
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 h1, h2, h3, h4, h5, h6 {
@@ -777,10 +789,13 @@ img {
 
 /* Highlights & in-page search */
 mark.ai-hl {
-  border-radius: 3px;
-  padding: 0 2px;
+  border-radius: 4px;
+  padding: 0.05em 0.14em;
   color: inherit;
   cursor: pointer;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  transition: box-shadow 0.2s ease, outline-color 0.2s ease;
 }
 mark.ai-hl.hl-yellow { background: var(--hl-yellow); }
 mark.ai-hl.hl-pink { background: var(--hl-pink); }
@@ -789,7 +804,30 @@ mark.ai-hl.hl-green { background: var(--hl-green); }
 mark.ai-hl.hl-blue { background: var(--hl-blue); }
 mark.ai-hl.hl-purple { background: var(--hl-purple); }
 mark.ai-hl.has-comment {
-  border-bottom: 2px solid var(--primary);
+  border-bottom: 2px dashed var(--primary);
+  padding-bottom: 1px;
+}
+
+@keyframes annFlash {
+  0% {
+    box-shadow: 0 0 0 0 var(--primary);
+    outline: 2px solid var(--primary);
+    outline-offset: 1px;
+  }
+  45% {
+    box-shadow: 0 0 0 5px color-mix(in srgb, var(--primary) 30%, transparent);
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+    outline: 2px solid transparent;
+    outline-offset: 0;
+  }
+}
+
+mark.ai-hl.ann-flash {
+  animation: annFlash 1.35s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 mark.find-match {
@@ -802,4 +840,51 @@ mark.find-current {
   background: var(--primary);
   color: var(--surface);
   border-radius: 2px;
+}
+
+@media print {
+  html, body {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+    background-color: var(--bg) !important;
+  }
+
+  .md-root {
+    padding: 8px 12px 24px 12px;
+    max-width: none;
+  }
+
+  .code-copy-btn,
+  .code-zoom-btn,
+  .code-zoom-toast,
+  .fold-toggle {
+    display: none !important;
+  }
+
+  .code-card,
+  .table-wrap,
+  .mermaid-card,
+  .thinking-card,
+  blockquote,
+  img {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .code-card pre,
+  .code-card pre code,
+  .code-card pre .code-line-text {
+    white-space: pre-wrap !important;
+    word-break: break-word !important;
+    overflow-x: visible !important;
+  }
+
+  .code-scroll-wrap::after {
+    display: none !important;
+  }
+
+  h1, h2, h3, h4, h5, h6 {
+    break-after: avoid;
+    page-break-after: avoid;
+  }
 }

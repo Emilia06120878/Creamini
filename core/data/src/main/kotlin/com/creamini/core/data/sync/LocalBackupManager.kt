@@ -18,6 +18,8 @@ import com.creamini.core.data.db.TodoEntity
 import com.creamini.core.data.db.TodoListEntity
 import com.creamini.core.data.markdown.RichDocConverter
 import com.creamini.core.data.media.MediaStorageManager
+import com.creamini.core.data.reminder.ReminderScheduler
+import com.creamini.core.data.repo.SearchRepository
 import com.creamini.core.model.NoteType
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
@@ -72,6 +74,8 @@ class LocalBackupManager @Inject constructor(
     @ApplicationContext private val context: Context,
     private val database: CreaminiDatabase,
     private val mediaStorage: MediaStorageManager,
+    private val searchRepository: SearchRepository,
+    private val reminderScheduler: ReminderScheduler,
     private val json: Json
 ) {
     suspend fun exportFullZip(outputStream: OutputStream): Int = withContext(Dispatchers.IO) {
@@ -232,6 +236,10 @@ class LocalBackupManager @Inject constructor(
             val file = extractedMedia[m.zipEntryName] ?: return@mapNotNull null
             MediaAssetEntity(m.id, m.noteId, m.kind, m.sha256, file.absolutePath, null, m.originalName, m.mimeType, m.sizeBytes, m.durationMs, m.createdAt)
         })
+
+        // Keep FTS index and scheduled system alarms in sync with restored data
+        runCatching { searchRepository.rebuildSearchIndex() }
+        runCatching { reminderScheduler.rescheduleAllPending(database) }
 
         snapshot.notes.size + snapshot.todos.size + snapshot.events.size
     }

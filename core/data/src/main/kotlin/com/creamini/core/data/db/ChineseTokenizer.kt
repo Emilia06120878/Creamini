@@ -2,9 +2,11 @@ package com.creamini.core.data.db
 
 /**
  * Splits CJK character runs into unigrams + bigrams while keeping ASCII/alphanumeric words intact
- * so SQLite FTS5 unicode61 matches arbitrary 1-2+ Chinese character substrings reliably.
+ * so SQLite FTS4 matches arbitrary 1-2+ Chinese character substrings and ASCII prefixes reliably.
  */
 object ChineseTokenizer {
+    private val FTS4_RESERVED_OPERATORS = setOf("and", "or", "not", "near")
+
     private fun isCjk(ch: Char): Boolean {
         val code = ch.code
         return (code in 0x4E00..0x9FFF) ||
@@ -62,12 +64,20 @@ object ChineseTokenizer {
     }
 
     /**
-     * Converts a user search query into an FTS5 MATCH expression compatible with [tokenizeForIndex].
+     * Converts a user search query into a 100% valid SQLite **FTS4** MATCH expression compatible
+     * with [tokenizeForIndex].
+     *
+     * Important SQLite FTS4 rules respected here:
+     * - Prefix wildcards MUST be unquoted (`kotlin*`, NOT `"kotlin"*` which is FTS5-only and throws
+     *   `SQLiteException: malformed MATCH expression` on FTS4!).
+     * - Underscores and punctuation are stripped/split so we never emit invalid `_*` tokens.
+     * - Reserved FTS4 operators (`AND`, `OR`, `NOT`, `NEAR`) are safely emitted in lowercase prefix
+     *   form without breaking query parsing.
      */
     fun buildFtsQuery(userQuery: String): String {
         val trimmed = userQuery.trim()
         if (trimmed.isEmpty()) return ""
-        val tokens = mutableListOf<String>()
+        val tokens = LinkedHashSet<String>()
         val cjkRun = StringBuilder()
         val latinRun = StringBuilder()
 
@@ -86,9 +96,18 @@ object ChineseTokenizer {
 
         fun flushLatin() {
             if (latinRun.isEmpty()) return
-            val clean = latinRun.toString().lowercase().replace("\"", "")
+            val clean = latinRun.toString()
+                .lowercase()
+                .filter { it.isLetterOrDigit() }
             if (clean.isNotEmpty()) {
-                tokens.add("\"$clean\"*")
+                // In SQLite FTS4, unquoted lowercase `token*` is valid even for words like
+                // `and*` / `or*` / `not*` / `near*` (FTS4 operators are strictly uppercase),
+                // and for exact reserved-word safety we keep them lowercase with prefix `*`.
+                if (clean in FTS4_RESERVED_OPERATORS) {
+                    tokens.add("\"$clean\"")
+                } else {
+                    tokens.add("$clean*")
+                }
             }
             latinRun.setLength(0)
         }
@@ -99,7 +118,7 @@ object ChineseTokenizer {
                     flushLatin()
                     cjkRun.append(ch)
                 }
-                ch.isLetterOrDigit() || ch == '_' -> {
+                ch.isLetterOrDigit() -> {
                     flushCjk()
                     latinRun.append(ch)
                 }

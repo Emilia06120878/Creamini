@@ -2767,8 +2767,8 @@ private fun CalendarTodoQuickEditSheet(
             title = s.tr("调整待办日程", "Schedule Todo"),
             initialDate = currentZdt?.toLocalDate(),
             initialHasTime = hasDueTime,
-            initialHour = currentZdt?.hour ?: 9,
-            initialMinute = currentZdt?.minute ?: 0,
+            initialHour = if (hasDueTime && currentZdt != null) currentZdt.hour else 9,
+            initialMinute = if (hasDueTime && currentZdt != null) currentZdt.minute else 0,
             initialReminderOffsetMinutes = reminderOffsetMinutes,
             initialRecurrence = recurrence,
             weekStartsOnMonday = weekStartsOnMonday,
@@ -2842,14 +2842,14 @@ fun EventEditorSheet(
     var isAllDay by remember(existingEvent) { mutableStateOf(existingEvent?.isAllDay ?: false) }
     var startDate by remember(existingEvent) { mutableStateOf(initStartDt.toLocalDate()) }
     var startHour by remember(existingEvent) { mutableIntStateOf(initStartDt.hour) }
-    var startMinute by remember(existingEvent) { mutableIntStateOf((initStartDt.minute / 5) * 5) }
+    var startMinute by remember(existingEvent) { mutableIntStateOf(initStartDt.minute) }
     var endDate by remember(existingEvent) {
         val rawEnd = initEndDt.toLocalDate()
         val startLocal = initStartDt.toLocalDate()
         mutableStateOf(if (rawEnd.isBefore(startLocal)) startLocal else rawEnd)
     }
     var endHour by remember(existingEvent) { mutableIntStateOf(initEndDt.hour) }
-    var endMinute by remember(existingEvent) { mutableIntStateOf((initEndDt.minute / 5) * 5) }
+    var endMinute by remember(existingEvent) { mutableIntStateOf(initEndDt.minute) }
     var location by remember(existingEvent) { mutableStateOf(existingEvent?.location.orEmpty()) }
     var description by remember(existingEvent) { mutableStateOf(existingEvent?.description.orEmpty()) }
     var colorKey by remember(existingEvent) { mutableStateOf(existingEvent?.colorKey ?: CardColorKey.AMBER) }
@@ -2960,7 +2960,7 @@ fun EventEditorSheet(
                                 startHour = h
                                 startMinute = m
                                 if (endDate == startDate && (endHour * 60 + endMinute) <= (h * 60 + m)) {
-                                    val bumped = (h * 60 + m + 60).coerceAtMost(23 * 60 + 55)
+                                    val bumped = (h * 60 + m + 60).coerceAtMost(23 * 60 + 59)
                                     endHour = bumped / 60
                                     endMinute = bumped % 60
                                 }
@@ -3235,80 +3235,117 @@ private fun TimeStepperRow(
     onChange: (Int, Int) -> Unit
 ) {
     val s = CreaminiThemeTokens.strings
-    Row(
+    Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.weight(1f)
-        )
-        Surface(
-            shape = RoundedCornerShape(10.dp),
-            color = MaterialTheme.colorScheme.surface
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(
-                    onClick = { onChange((hour + 23) % 24, minute) },
-                    modifier = Modifier.size(30.dp)
-                ) {
-                    Icon(
-                        Icons.Default.ChevronLeft,
-                        contentDescription = s.tr("减1小时", "-1 hour"),
-                        modifier = Modifier.size(16.dp)
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f)
+            )
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surface
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = { onChange((hour + 23) % 24, minute) },
+                        modifier = Modifier.size(30.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.ChevronLeft,
+                            contentDescription = s.tr("减1小时", "-1 hour"),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    Text(
+                        text = formatHourShort(hour, use24HourClock, s),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 4.dp)
                     )
+                    IconButton(
+                        onClick = { onChange((hour + 1) % 24, minute) },
+                        modifier = Modifier.size(30.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.ChevronRight,
+                            contentDescription = s.tr("加1小时", "+1 hour"),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                 }
-                Text(
-                    text = formatHourShort(hour, use24HourClock, s),
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 4.dp)
-                )
-                IconButton(
-                    onClick = { onChange((hour + 1) % 24, minute) },
-                    modifier = Modifier.size(30.dp)
-                ) {
-                    Icon(
-                        Icons.Default.ChevronRight,
-                        contentDescription = s.tr("加1小时", "+1 hour"),
-                        modifier = Modifier.size(16.dp)
+            }
+            Text(":", fontWeight = FontWeight.Bold)
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surface
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = { onChange(hour, (minute + 59) % 60) },
+                        modifier = Modifier.size(30.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.ChevronLeft,
+                            contentDescription = s.tr("减1分钟", "-1 min"),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    Text(
+                        text = String.format(Locale.US, "%02d", minute),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 4.dp)
                     )
+                    IconButton(
+                        onClick = { onChange(hour, (minute + 1) % 60) },
+                        modifier = Modifier.size(30.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.ChevronRight,
+                            contentDescription = s.tr("加1分钟", "+1 min"),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                 }
             }
         }
-        Text(":", fontWeight = FontWeight.Bold)
-        Surface(
-            shape = RoundedCornerShape(10.dp),
-            color = MaterialTheme.colorScheme.surface
+
+        // Compact quick minute jumps (-5m / +5m / :00 / :30) alongside 1-minute precision
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(
-                    onClick = { onChange(hour, (minute + 55) % 60) },
-                    modifier = Modifier.size(30.dp)
+            fun shiftBy(deltaMin: Int) {
+                val total = ((hour * 60 + minute + deltaMin) % 1440 + 1440) % 1440
+                onChange(total / 60, total % 60)
+            }
+            listOf(
+                "-5m" to { shiftBy(-5) },
+                "+5m" to { shiftBy(5) },
+                ":00" to { onChange(hour, 0) },
+                ":30" to { onChange(hour, 30) }
+            ).forEach { (chipLabel, action) ->
+                Surface(
+                    onClick = action,
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant)
                 ) {
-                    Icon(
-                        Icons.Default.ChevronLeft,
-                        contentDescription = s.tr("减5分钟", "-5 min"),
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
-                Text(
-                    text = String.format(Locale.US, "%02d", minute),
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 4.dp)
-                )
-                IconButton(
-                    onClick = { onChange(hour, (minute + 5) % 60) },
-                    modifier = Modifier.size(30.dp)
-                ) {
-                    Icon(
-                        Icons.Default.ChevronRight,
-                        contentDescription = s.tr("加5分钟", "+5 min"),
-                        modifier = Modifier.size(16.dp)
+                    Text(
+                        text = chipLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                     )
                 }
             }

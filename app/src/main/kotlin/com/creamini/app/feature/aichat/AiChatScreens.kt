@@ -160,6 +160,7 @@ import com.creamini.core.model.HighlightColorKey
 import com.creamini.core.model.ItemLink
 import com.creamini.core.model.LinkItemType
 import com.creamini.core.model.Note
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -1281,9 +1282,13 @@ fun AiChatReaderScreen(
     val s = CreaminiThemeTokens.strings
     val isEnglish = CreaminiThemeTokens.isEnglish
     val context = LocalContext.current
-    val note by viewModel.observeNote(noteId).collectAsState(initial = null)
-    val annotations by viewModel.observeAnnotations(noteId).collectAsState(initial = emptyList())
-    val links by viewModel.observeLinks(noteId).collectAsState(initial = emptyList())
+    val scope = rememberCoroutineScope()
+    val noteFlow = remember(noteId) { viewModel.observeNote(noteId) }
+    val annotationsFlow = remember(noteId) { viewModel.observeAnnotations(noteId) }
+    val linksFlow = remember(noteId) { viewModel.observeLinks(noteId) }
+    val note by noteFlow.collectAsState(initial = null)
+    val annotations by annotationsFlow.collectAsState(initial = emptyList())
+    val links by linksFlow.collectAsState(initial = emptyList())
     val listState by viewModel.listState.collectAsState()
 
     val webController = remember(noteId) { MarkdownWebController() }
@@ -1299,6 +1304,7 @@ fun AiChatReaderScreen(
     var activeHeadingId by remember(noteId) { mutableStateOf<String?>(null) }
 
     var selectedText by remember(noteId) { mutableStateOf<TextSelectionPayload?>(null) }
+    var selectionClearJob by remember(noteId) { mutableStateOf<Job?>(null) }
     var showTocSheet by remember(noteId) { mutableStateOf(false) }
     var showAnnotationsSheet by remember(noteId) { mutableStateOf(false) }
     var focusedAnnotationId by remember(noteId) { mutableStateOf<String?>(null) }
@@ -1306,10 +1312,18 @@ fun AiChatReaderScreen(
 
     // Comment & annotation dialogs
     var pendingCommentSelection by remember { mutableStateOf<TextSelectionPayload?>(null) }
+    val latestPendingCommentSelection by rememberUpdatedState(pendingCommentSelection)
     var commentDraft by remember { mutableStateOf("") }
     var commentColorKey by remember { mutableStateOf(preferences.highlightColorKey.name.lowercase()) }
     var editingAnnotation by remember { mutableStateOf<AiAnnotation?>(null) }
     var editAnnotationComment by remember { mutableStateOf("") }
+
+    fun dismissSelectionImmediately() {
+        selectionClearJob?.cancel()
+        selectionClearJob = null
+        selectedText = null
+        webController.clearSelection()
+    }
 
     // Meta / overflow dialogs
     var showOverflowMenu by remember { mutableStateOf(false) }
@@ -1479,7 +1493,7 @@ fun AiChatReaderScreen(
                             } else {
                                 editTitle = currentNote.title
                                 editContent = TextFieldValue(currentNote.contentRaw)
-                                selectedText = null
+                                dismissSelectionImmediately()
                                 if (showSearchBar) {
                                     webController.clearFind()
                                     showSearchBar = false
@@ -1629,7 +1643,14 @@ fun AiChatReaderScreen(
                                 onClick = {
                                     showOverflowMenu = false
                                     flushEditsIfNeeded()
-                                    NoteExporter.printOrExportPdf(context, currentNote, effectiveCssVars)
+                                    NoteExporter.printOrExportPdf(
+                                        context = context,
+                                        note = currentNote,
+                                        paperThemeCssVars = effectiveCssVars,
+                                        markdownSettings = preferences.markdownSettings,
+                                        annotations = annotations,
+                                        isEnglish = isEnglish
+                                    )
                                 }
                             )
                             DropdownMenuItem(
@@ -1806,7 +1827,21 @@ fun AiChatReaderScreen(
                             findTotal = tot
                         },
                         onSelectionChanged = { payload ->
-                            selectedText = payload
+                            if (payload != null) {
+                                selectionClearJob?.cancel()
+                                selectionClearJob = null
+                                selectedText = payload
+                            } else if (latestPendingCommentSelection == null && selectedText != null) {
+                                // Grace window prevents Android WebView focus-loss from dropping taps on the floating action bar
+                                selectionClearJob?.cancel()
+                                selectionClearJob = scope.launch {
+                                    delay(450L)
+                                    if (latestPendingCommentSelection == null) {
+                                        selectedText = null
+                                    }
+                                    selectionClearJob = null
+                                }
+                            }
                         },
                         onAnnotationClicked = { annId ->
                             focusedAnnotationId = annId
@@ -1843,7 +1878,7 @@ fun AiChatReaderScreen(
                                         colorKey = colorKey,
                                         comment = ""
                                     )
-                                    selectedText = null
+                                    dismissSelectionImmediately()
                                     Toast.makeText(
                                         context,
                                         s.tr("已添加高亮", "Highlight added"),
@@ -1851,13 +1886,15 @@ fun AiChatReaderScreen(
                                     ).show()
                                 },
                                 onAnnotate = {
+                                    selectionClearJob?.cancel()
+                                    selectionClearJob = null
                                     pendingCommentSelection = sel
                                     commentDraft = ""
                                     commentColorKey = preferences.highlightColorKey.name.lowercase()
                                 },
                                 onExcerptToMemo = {
                                     viewModel.excerptToMemo(currentNote, sel.text)
-                                    selectedText = null
+                                    dismissSelectionImmediately()
                                     Toast.makeText(
                                         context,
                                         s.tr("已摘录生成新备忘录", "Excerpt saved as a new memo"),
@@ -1866,7 +1903,7 @@ fun AiChatReaderScreen(
                                 },
                                 onExcerptToTodo = {
                                     viewModel.excerptToTodo(currentNote, sel.text)
-                                    selectedText = null
+                                    dismissSelectionImmediately()
                                     Toast.makeText(
                                         context,
                                         s.tr("已转为待办任务", "Converted to todo"),
@@ -1876,7 +1913,7 @@ fun AiChatReaderScreen(
                                 onCopy = {
                                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                     cm.setPrimaryClip(ClipData.newPlainText("Excerpt", sel.text))
-                                    selectedText = null
+                                    dismissSelectionImmediately()
                                     Toast.makeText(
                                         context,
                                         s.tr("已复制选中文本", "Selection copied"),
@@ -2060,6 +2097,13 @@ fun AiChatReaderScreen(
                             val isFocused = ann.id == focusedAnnotationId
                             val hlColor = annotationHighlightColor(ann.highlightColorKey)
                             Surface(
+                                onClick = {
+                                    focusedAnnotationId = ann.id
+                                    showAnnotationsSheet = false
+                                    if (!isEditMode) {
+                                        webController.scrollToAnnotation(ann.id)
+                                    }
+                                },
                                 shape = RoundedCornerShape(14.dp),
                                 color = if (isFocused) {
                                     MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
@@ -2148,7 +2192,10 @@ fun AiChatReaderScreen(
             orderedHighlightKeys(preferences.highlightColorKey)
         }
         AlertDialog(
-            onDismissRequest = { pendingCommentSelection = null },
+            onDismissRequest = {
+                pendingCommentSelection = null
+                dismissSelectionImmediately()
+            },
             shape = RoundedCornerShape(24.dp),
             title = { Text(s.tr("添加高亮批注", "Add Highlight Note"), fontWeight = FontWeight.SemiBold) },
             text = {
@@ -2217,7 +2264,12 @@ fun AiChatReaderScreen(
                             comment = commentDraft.trim()
                         )
                         pendingCommentSelection = null
-                        selectedText = null
+                        dismissSelectionImmediately()
+                        Toast.makeText(
+                            context,
+                            s.tr("已保存高亮批注", "Highlight note saved"),
+                            Toast.LENGTH_SHORT
+                        ).show()
                     },
                     shape = RoundedCornerShape(12.dp)
                 ) {
@@ -2225,7 +2277,12 @@ fun AiChatReaderScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { pendingCommentSelection = null }) {
+                TextButton(
+                    onClick = {
+                        pendingCommentSelection = null
+                        dismissSelectionImmediately()
+                    }
+                ) {
                     Text(s.cancel)
                 }
             }

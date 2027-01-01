@@ -68,7 +68,9 @@ data class CreaminiExtendedColors(
     val highlightRed: Color = Color(0x6BE8766C),
     val highlightPurple: Color = Color(0x73B298E6),
     val activeHighlightKey: HighlightColorKey = HighlightColorKey.YELLOW,
-    val activeHighlight: HighlightColorPalette = resolveHighlightPalette(HighlightColorKey.YELLOW, ResolvedTheme.CREAM)
+    val activeHighlight: HighlightColorPalette = resolveThemeDefaultUiHighlight(ResolvedTheme.CREAM),
+    val quoteHighlight: HighlightColorPalette = resolveHighlightPalette(HighlightColorKey.YELLOW, ResolvedTheme.CREAM),
+    val isHighlightSyncedToAppAccent: Boolean = false
 ) {
     fun highlightPalette(key: HighlightColorKey): HighlightColorPalette =
         resolveHighlightPalette(key, resolvedTheme)
@@ -323,6 +325,82 @@ fun resolveHighlightPalette(
 }
 
 /**
+ * Native, calm UI highlight & badge palette for each base [ResolvedTheme] used when
+ * "Sync highlight color to all app accents" (`applyHighlightAsAppAccent`) is OFF.
+ * Keeps app UI chrome anchored to the selected theme's natural caramel / slate-blue /
+ * champagne-gold accent instead of leaking the quote highlight color into badges and tabs.
+ */
+fun resolveThemeDefaultUiHighlight(resolved: ResolvedTheme): HighlightColorPalette = when (resolved) {
+    ResolvedTheme.CREAM -> HighlightColorPalette(
+        key = HighlightColorKey.YELLOW,
+        swatch = Color(0xFFBF7E45),
+        softBg = Color(0xFFF4E2CC),
+        border = Color(0xFFBF7E45),
+        ink = Color(0xFF6B4118),
+        accentPrimary = Color(0xFFBF7E45),
+        onAccentPrimary = Color(0xFFFFFDF9),
+        accentContainer = Color(0xFFF4E2CC),
+        onAccentContainer = Color(0xFF4E2F12),
+        cssBgRgba = "rgba(191, 126, 69, 0.18)",
+        cssBorderRgba = "rgba(191, 126, 69, 0.50)",
+        solidBg = Color(0xFFF7E8D4),
+        quoteInk = Color(0xFF9A6300)
+    )
+
+    ResolvedTheme.LIGHT -> HighlightColorPalette(
+        key = HighlightColorKey.BLUE,
+        swatch = Color(0xFF4A6FA5),
+        softBg = Color(0xFFDCE6F5),
+        border = Color(0xFF4A6FA5),
+        ink = Color(0xFF1D3557),
+        accentPrimary = Color(0xFF4A6FA5),
+        onAccentPrimary = Color(0xFFFFFFFF),
+        accentContainer = Color(0xFFDCE6F5),
+        onAccentContainer = Color(0xFF1D3557),
+        cssBgRgba = "rgba(74, 111, 165, 0.16)",
+        cssBorderRgba = "rgba(74, 111, 165, 0.48)",
+        solidBg = Color(0xFFE3ECF9),
+        quoteInk = Color(0xFF2862A8)
+    )
+
+    ResolvedTheme.DARK -> HighlightColorPalette(
+        key = HighlightColorKey.YELLOW,
+        swatch = Color(0xFFDFB16B),
+        softBg = Color(0xFF3A2F1F),
+        border = Color(0xFFDFB16B),
+        ink = Color(0xFFF5D89E),
+        accentPrimary = Color(0xFFDFB16B),
+        onAccentPrimary = Color(0xFF1F170B),
+        accentContainer = Color(0xFF3A2F1F),
+        onAccentContainer = Color(0xFFF5D89E),
+        cssBgRgba = "rgba(223, 177, 107, 0.22)",
+        cssBorderRgba = "rgba(223, 177, 107, 0.55)",
+        solidBg = Color(0xFF332A1C),
+        quoteInk = Color(0xFFF5CA5C)
+    )
+}
+
+/**
+ * Resolves the effective UI highlight palette exposed via [CreaminiExtendedColors.activeHighlight]:
+ * - When [applyHighlightAsAppAccent] is true, adopts [resolveHighlightPalette] for [highlightKey].
+ * - When [applyHighlightAsAppAccent] is false, uses the theme's native calm UI accent
+ *   ([resolveThemeDefaultUiHighlight]) while preserving [quoteInk] from [highlightKey] so quote
+ *   previews always reflect the user's quote highlight color.
+ */
+fun resolveEffectiveUiHighlight(
+    highlightKey: HighlightColorKey,
+    resolved: ResolvedTheme,
+    applyHighlightAsAppAccent: Boolean
+): HighlightColorPalette {
+    val quotePalette = resolveHighlightPalette(highlightKey, resolved)
+    return if (applyHighlightAsAppAccent) {
+        quotePalette
+    } else {
+        resolveThemeDefaultUiHighlight(resolved).copy(quoteInk = quotePalette.quoteInk)
+    }
+}
+
+/**
  * Optionally applies the user's chosen highlight color as the Material3 primary accent while
  * preserving the base Cream / Light / Dark canvas and readable contrast ratios.
  */
@@ -477,7 +555,9 @@ val CreamExtendedColors: CreaminiExtendedColors = CreaminiExtendedColors(
     highlightRed = Color(0x66EB847B),
     highlightPurple = Color(0x73BCA6F2),
     activeHighlightKey = HighlightColorKey.YELLOW,
-    activeHighlight = resolveHighlightPalette(HighlightColorKey.YELLOW, ResolvedTheme.CREAM)
+    activeHighlight = resolveThemeDefaultUiHighlight(ResolvedTheme.CREAM),
+    quoteHighlight = resolveHighlightPalette(HighlightColorKey.YELLOW, ResolvedTheme.CREAM),
+    isHighlightSyncedToAppAccent = false
 )
 
 val LightExtendedColors: CreaminiExtendedColors = CreaminiExtendedColors(
@@ -497,7 +577,9 @@ val LightExtendedColors: CreaminiExtendedColors = CreaminiExtendedColors(
     highlightRed = Color(0x66F58B84),
     highlightPurple = Color(0x73C4B5FD),
     activeHighlightKey = HighlightColorKey.YELLOW,
-    activeHighlight = resolveHighlightPalette(HighlightColorKey.YELLOW, ResolvedTheme.LIGHT)
+    activeHighlight = resolveThemeDefaultUiHighlight(ResolvedTheme.LIGHT),
+    quoteHighlight = resolveHighlightPalette(HighlightColorKey.YELLOW, ResolvedTheme.LIGHT),
+    isHighlightSyncedToAppAccent = false
 )
 
 val DarkExtendedColors: CreaminiExtendedColors = CreaminiExtendedColors(
@@ -517,7 +599,9 @@ val DarkExtendedColors: CreaminiExtendedColors = CreaminiExtendedColors(
     highlightRed = Color(0x4AEF4444),
     highlightPurple = Color(0x4E8B5CF6),
     activeHighlightKey = HighlightColorKey.YELLOW,
-    activeHighlight = resolveHighlightPalette(HighlightColorKey.YELLOW, ResolvedTheme.DARK)
+    activeHighlight = resolveThemeDefaultUiHighlight(ResolvedTheme.DARK),
+    quoteHighlight = resolveHighlightPalette(HighlightColorKey.YELLOW, ResolvedTheme.DARK),
+    isHighlightSyncedToAppAccent = false
 )
 
 /**

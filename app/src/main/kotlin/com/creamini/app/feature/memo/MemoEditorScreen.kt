@@ -345,19 +345,21 @@ fun MemoEditorScreen(
     LaunchedEffect(observedNote?.id) {
         val note = observedNote ?: return@LaunchedEffect
         if (!initialized) {
-            title = note.title
-            if (note.type == NoteType.MEMO_RICH) {
-                val decoded = RichDocConverter.decode(note.contentRaw)
-                blocks = decoded.blocks.ifEmpty { listOf(RichBlock.Paragraph()) }
-                activeBlockId = blocks.firstOrNull()?.id
-            } else {
-                markdownText = note.contentRaw
+            if (!isDirty) {
+                title = note.title
+                if (note.type == NoteType.MEMO_RICH) {
+                    val decoded = RichDocConverter.decode(note.contentRaw)
+                    blocks = decoded.blocks.ifEmpty { listOf(RichBlock.Paragraph()) }
+                    activeBlockId = blocks.firstOrNull()?.id
+                } else {
+                    markdownText = note.contentRaw
+                }
             }
-            val hasContent = note.title.isNotBlank() ||
+            val hasContent = title.isNotBlank() ||
                 note.plainText.isNotBlank() ||
-                (note.type == NoteType.MEMO_MD && note.contentRaw.isNotBlank()) ||
+                (note.type == NoteType.MEMO_MD && markdownText.isNotBlank()) ||
                 (note.type == NoteType.MEMO_RICH && blocks.any { !isBlockEmpty(it) })
-            isReadMode = preferences.openMemoInReadMode && hasContent
+            isReadMode = preferences.openMemoInReadMode && hasContent && !isDirty
             mdPreviewMode = note.type == NoteType.MEMO_MD && isReadMode
             initialized = true
         }
@@ -429,28 +431,38 @@ fun MemoEditorScreen(
         isDirty = true
     }
 
-    // 500ms debounced auto-save + crash draft backup
+    // 500ms debounced auto-save + crash draft backup (slight draft debounce avoids racing quick Back flush)
     LaunchedEffect(initialized, title, blocks, markdownText, isDirty) {
         if (!initialized || !isDirty) return@LaunchedEffect
         val base = currentNote ?: return@LaunchedEffect
+        delay(180L)
         val raw = if (base.type == NoteType.MEMO_RICH) {
             RichDocConverter.encode(RichDocument(blocks = blocks))
         } else {
             markdownText
         }
         viewModel.saveDraft(base.id, base.type, title, raw)
-        delay(500L)
+        delay(320L)
         buildCurrentNoteForSave()?.let { toSave ->
             viewModel.saveNote(toSave)
             isDirty = false
         }
     }
 
-    // Flush pending edits when leaving screen
+    // Flush pending edits (including title-only edits) when leaving screen or switching mode
     val latestFlush by rememberUpdatedState {
-        if (initialized && isDirty) {
-            buildCurrentNoteForSave()?.let { viewModel.saveNote(it) }
-            isDirty = false
+        if (initialized) {
+            val base = currentNote
+            val pending = buildCurrentNoteForSave()
+            val hasUnsavedDelta = isDirty || (
+                base != null && pending != null && (
+                    pending.title != base.title || pending.contentRaw != base.contentRaw
+                )
+            )
+            if (hasUnsavedDelta && pending != null) {
+                viewModel.saveNote(pending)
+                isDirty = false
+            }
         }
     }
     DisposableEffect(noteId) {
@@ -771,6 +783,7 @@ fun MemoEditorScreen(
                 },
                 navigationIcon = {
                     IconButton(onClick = {
+                        keyboardController?.hide()
                         latestFlush()
                         onBack()
                     }) {
@@ -1525,6 +1538,7 @@ fun MemoEditorScreen(
         MemoReminderDialog(
             onDismiss = { showReminderDialog = false },
             onSchedule = { triggerAtMillis ->
+                latestFlush()
                 val toRemind = buildCurrentNoteForSave() ?: currentNote
                 viewModel.setNoteReminder(toRemind, triggerAtMillis)
                 val fmt = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(triggerAtMillis))
@@ -3646,7 +3660,7 @@ private fun MemoReminderDialog(
                 ReminderPresetRow(s.tr("明早 09:00", "Tomorrow at 09:00")) { onSchedule(tomorrowMorningMillis) }
                 HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                 ReminderPresetRow(s.tr("自定义日期与时间...", "Custom date & time...")) {
-                    val cal = Calendar.getInstance()
+                    val cal = Calendar.getInstance().apply { add(Calendar.MINUTE, 2) }
                     DatePickerDialog(
                         context,
                         { _, year, month, day ->

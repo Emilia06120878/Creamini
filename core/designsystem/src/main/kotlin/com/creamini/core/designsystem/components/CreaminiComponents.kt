@@ -848,8 +848,9 @@ fun CreaminiConfirmDialog(
 }
 
 /**
- * Compact marker-style pill using the user's active highlight color (default soft yellow,
- * customizable to pink/red/green/blue/purple) for subtle UI text emphasis.
+ * Compact marker-style pill using the effective UI highlight palette ([CreaminiThemeTokens.colors.activeHighlight]):
+ * adopts the base theme's native calm accent when highlight-to-app accent sync is OFF, or the user's
+ * selected highlight color when sync is ON.
  */
 @Composable
 fun HighlightedTextBadge(

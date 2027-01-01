@@ -548,8 +548,8 @@ fun TodoScreen(
                                 notes = form.notes,
                                 priority = form.priority,
                                 dueAtMillis = form.dueAt,
-                                hasDueTime = form.hasDueTime,
-                                reminderAtMillis = form.reminderAt,
+                                hasDueTime = if (form.dueAt == null) false else form.hasDueTime,
+                                reminderAtMillis = if (form.dueAt == null) null else form.reminderAt,
                                 recurrence = form.recurrence,
                                 listId = form.listId
                             )

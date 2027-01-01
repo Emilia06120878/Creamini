@@ -80,6 +80,9 @@ interface TagDao {
     )
     suspend fun getTagsForTodo(todoId: String): List<TagEntity>
 
+    @Query("SELECT * FROM todo_tags")
+    suspend fun getAllTodoTags(): List<TodoTagCrossRef>
+
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun attachTagToTodo(ref: TodoTagCrossRef)
 
@@ -401,6 +404,9 @@ interface ReminderDao {
     @Query("UPDATE reminders SET isFired = 1, updatedAt = :now WHERE id = :id")
     suspend fun markFired(id: String, now: Long)
 
+    @Query("UPDATE reminders SET isFired = 1, updatedAt = :now WHERE id = :id AND isFired = 0 AND isDismissed = 0")
+    suspend fun markFiredIfPending(id: String, now: Long): Int
+
     @Query("UPDATE reminders SET isDismissed = 1, updatedAt = :now WHERE id = :id")
     suspend fun markDismissed(id: String, now: Long)
 
@@ -441,13 +447,30 @@ interface SearchDao {
     @Query("DELETE FROM search_index_meta WHERE itemKey = :itemKey")
     suspend fun deleteByKey(itemKey: String)
 
+    @Query("DELETE FROM search_index_meta WHERE isPrivate = 1")
+    suspend fun deletePrivateMeta()
+
+    @Query("DELETE FROM search_index_meta")
+    suspend fun clearAllMeta()
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertMeta(meta: SearchIndexMetaEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertMetaAll(items: List<SearchIndexMetaEntity>)
 
     @Transaction
     suspend fun replaceIndexItem(meta: SearchIndexMetaEntity) {
         deleteByKey(meta.itemKey)
         insertMeta(meta)
+    }
+
+    @Transaction
+    suspend fun replaceAllMeta(items: List<SearchIndexMetaEntity>) {
+        clearAllMeta()
+        if (items.isNotEmpty()) {
+            insertMetaAll(items)
+        }
     }
 
     @Query(

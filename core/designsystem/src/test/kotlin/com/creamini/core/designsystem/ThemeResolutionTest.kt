@@ -15,9 +15,12 @@ import com.creamini.core.designsystem.theme.ResolvedTheme
 import com.creamini.core.designsystem.theme.applyHighlightAccent
 import com.creamini.core.designsystem.theme.defaultMarkdownHeadingColors
 import com.creamini.core.designsystem.theme.normalizeHexColor
+import com.creamini.core.designsystem.theme.resolveEffectiveUiHighlight
 import com.creamini.core.designsystem.theme.resolveHighlightPalette
 import com.creamini.core.designsystem.theme.resolveMarkdownHeadingColors
 import com.creamini.core.designsystem.theme.resolveTheme
+import com.creamini.core.designsystem.theme.resolveThemeDefaultUiHighlight
+import com.creamini.core.designsystem.theme.toCssHex
 import com.creamini.core.designsystem.theme.toCssThemeVariables
 import com.creamini.core.model.AppLanguage
 import com.creamini.core.model.CardColorKey
@@ -541,6 +544,107 @@ class ThemeResolutionTest {
                 uniform["--text-muted"],
                 resolveMarkdownHeadingColors(resolved, coloredHeadings = false)[6]
             )
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // v0.1.3: decoupled quote highlight vs app UI accent sync toggle
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    fun applyHighlightAccent_toggleFalseTrueFalse_restoresExactBaseAccentTokens() {
+        for (resolved in ResolvedTheme.entries) {
+            val base = baseSchemeFor(resolved)
+            for (key in HighlightColorKey.entries) {
+                val off1 = applyHighlightAccent(base, resolved, key, applyAsAppAccent = false)
+                val on = applyHighlightAccent(base, resolved, key, applyAsAppAccent = true)
+                val off2 = applyHighlightAccent(base, resolved, key, applyAsAppAccent = false)
+                val label = "$key/$resolved"
+
+                assertEquals("$label off1 == base", base, off1)
+                assertEquals("$label on primary", resolveHighlightPalette(key, resolved).accentPrimary, on.primary)
+                assertEquals("$label off2 primary restored", base.primary, off2.primary)
+                assertEquals("$label off2 onPrimary restored", base.onPrimary, off2.onPrimary)
+                assertEquals("$label off2 primaryContainer restored", base.primaryContainer, off2.primaryContainer)
+                assertEquals("$label off2 onPrimaryContainer restored", base.onPrimaryContainer, off2.onPrimaryContainer)
+                assertEquals("$label off2 surfaceTint restored", base.surfaceTint, off2.surfaceTint)
+                assertSame("$label off2 returns untouched base", base, off2)
+            }
+        }
+    }
+
+    @Test
+    fun resolveThemeDefaultUiHighlight_hasOpaqueSolidBgAndContrastSafeColorsAcrossAllThemes() {
+        for (resolved in ResolvedTheme.entries) {
+            val base = baseSchemeFor(resolved)
+            val uiDefault = resolveThemeDefaultUiHighlight(resolved)
+            assertEquals("$resolved solidBg must be 100% opaque", 1f, uiDefault.solidBg.alpha, 0.0001f)
+            assertEquals("$resolved quoteInk must be 100% opaque", 1f, uiDefault.quoteInk.alpha, 0.0001f)
+            assertEquals("$resolved swatch must be 100% opaque", 1f, uiDefault.swatch.alpha, 0.0001f)
+            assertEquals("$resolved ink must be 100% opaque", 1f, uiDefault.ink.alpha, 0.0001f)
+            assertEquals("$resolved accentPrimary matches base primary", base.primary, uiDefault.accentPrimary)
+            assertEquals("$resolved onAccentPrimary matches base onPrimary", base.onPrimary, uiDefault.onAccentPrimary)
+            assertEquals("$resolved accentContainer matches base primaryContainer", base.primaryContainer, uiDefault.accentContainer)
+            assertEquals("$resolved onAccentContainer matches base onPrimaryContainer", base.onPrimaryContainer, uiDefault.onAccentContainer)
+            assertValidRgba("$resolved default cssBgRgba", uiDefault.cssBgRgba)
+            assertValidRgba("$resolved default cssBorderRgba", uiDefault.cssBorderRgba)
+        }
+    }
+
+    @Test
+    fun resolveEffectiveUiHighlight_decouplesUiChromeWhenOffAndSyncsWhenOn() {
+        for (resolved in ResolvedTheme.entries) {
+            val themeDefault = resolveThemeDefaultUiHighlight(resolved)
+            for (key in HighlightColorKey.entries) {
+                val quotePalette = resolveHighlightPalette(key, resolved)
+                val unsynced = resolveEffectiveUiHighlight(key, resolved, applyHighlightAsAppAccent = false)
+                val synced = resolveEffectiveUiHighlight(key, resolved, applyHighlightAsAppAccent = true)
+                val label = "$key/$resolved"
+
+                // When OFF: UI chrome tokens stay anchored to base theme default, while quoteInk tracks highlightKey
+                assertEquals("$label unsynced softBg", themeDefault.softBg, unsynced.softBg)
+                assertEquals("$label unsynced border", themeDefault.border, unsynced.border)
+                assertEquals("$label unsynced ink", themeDefault.ink, unsynced.ink)
+                assertEquals("$label unsynced solidBg", themeDefault.solidBg, unsynced.solidBg)
+                assertEquals("$label unsynced accentPrimary", themeDefault.accentPrimary, unsynced.accentPrimary)
+                assertEquals("$label unsynced quoteInk tracks selected highlight", quotePalette.quoteInk, unsynced.quoteInk)
+
+                // When ON: every token adopts the selected highlight palette
+                assertEquals("$label synced equals quotePalette", quotePalette, synced)
+            }
+        }
+    }
+
+    @Test
+    fun cssVariables_decouplesPrimaryFromUserHlTextWhenOffAndSyncsWhenOn() {
+        for (resolved in ResolvedTheme.entries) {
+            val basePrimaryHex = toCssThemeVariables(resolved)["--primary"]
+            val baseContainerHex = toCssThemeVariables(resolved)["--primary-container"]
+            for (key in HighlightColorKey.entries) {
+                val quotePalette = resolveHighlightPalette(key, resolved)
+                val unsyncedVars = toCssThemeVariables(
+                    resolved = resolved,
+                    highlightColorKey = key,
+                    applyHighlightAsAppAccent = false
+                )
+                val syncedVars = toCssThemeVariables(
+                    resolved = resolved,
+                    highlightColorKey = key,
+                    applyHighlightAsAppAccent = true
+                )
+                val label = "$key/$resolved"
+
+                // Unsynced: --primary stays at base theme default while --user-hl-text tracks quote highlight color
+                assertEquals("$label unsynced --primary", basePrimaryHex, unsyncedVars["--primary"])
+                assertEquals("$label unsynced --primary-container", baseContainerHex, unsyncedVars["--primary-container"])
+                assertEquals("$label unsynced --user-hl-bg", quotePalette.cssBgRgba, unsyncedVars["--user-hl-bg"])
+                assertEquals("$label unsynced --user-hl-text", quotePalette.quoteInk.toCssHex(), unsyncedVars["--user-hl-text"])
+
+                // Synced: --primary adopts highlight accentPrimary AND --user-hl-text still tracks quote highlight color
+                assertEquals("$label synced --primary", quotePalette.accentPrimary.toCssHex(), syncedVars["--primary"])
+                assertEquals("$label synced --primary-container", quotePalette.accentContainer.toCssHex(), syncedVars["--primary-container"])
+                assertEquals("$label synced --user-hl-text", quotePalette.quoteInk.toCssHex(), syncedVars["--user-hl-text"])
+            }
         }
     }
 }

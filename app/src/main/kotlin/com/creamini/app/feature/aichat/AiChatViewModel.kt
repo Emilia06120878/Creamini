@@ -361,15 +361,18 @@ class AiChatViewModel @Inject constructor(
         colorKey: String,
         comment: String
     ) {
+        val cleanQuote = quoteText.trim()
+        if (cleanQuote.isEmpty()) return
+        val safeColor = colorKey.trim().lowercase().ifBlank { "yellow" }
         viewModelScope.launch {
             noteRepo.upsertAnnotation(
                 AiAnnotation(
                     noteId = noteId,
-                    quoteText = quoteText,
+                    quoteText = cleanQuote,
                     prefixContext = prefixCtx,
                     suffixContext = suffixCtx,
-                    startOffset = startOffset,
-                    highlightColorKey = colorKey,
+                    startOffset = startOffset.coerceAtLeast(0),
+                    highlightColorKey = safeColor,
                     comment = comment
                 )
             )

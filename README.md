@@ -6,7 +6,7 @@
 
 ![Platform](https://img.shields.io/badge/Android-8.0%2B%20(API%2026--35)-3DDC84?style=flat-square&logo=android&logoColor=white)
 ![Language](https://img.shields.io/badge/Kotlin-2.1%20%2B%20Jetpack%20Compose-7F52FF?style=flat-square&logo=kotlin&logoColor=white)
-![Version](https://img.shields.io/badge/Version-v0.1.2-BF7E45?style=flat-square)
+![Version](https://img.shields.io/badge/Version-v0.1.3-BF7E45?style=flat-square)
 ![Offline](https://img.shields.io/badge/Offline--First-100%25%20Local-4A6FA5?style=flat-square)
 
 ---
@@ -37,7 +37,7 @@ Creamini 以 **鲜打香草奶霜**、**纯净冷灰白**、**温润炭黑** 三
 ### 2. AI 聊天记录离线阅读与知识库（AI Chats）
 - **多渠道快速导入**：支持单/多 `.md` 文件及整目录 SAF 扫描导入、系统「分享/打开方式」直达、剪贴板快建；自动识别 UTF-8 / BOM / GB18030 编码，基于 SHA-256 去重提醒。
 - **自由排序与自定义标签**：内置 Gemini / ChatGPT / Claude / DeepSeek / Kimi / Grok，支持自由新增、管理与筛选自定义 AI 标签；列表支持**长按拖拽上下重排**并持久化顺序。
-- **100% 离线杂志级排版**：内置离线 `markdown-it` + `highlight.js` + `KaTeX`（含完整字体）+ `Mermaid`，提供克制编辑级 8 类代码语法色板、**H1–H6 多级标题默认分色与逐级自定义配色**、纯字体引号高亮、极简无内竖线表格、AI 对话视觉分层、**全格式 AI 思考过程自动识别与丝滑折叠**（兼容 `<think>` / `<details>` / ```` ```thinking ```` / 行首 `>` 引用思考段落）、**代码块内双指捏合全局缩放字号**、代码自动换行/行号/一键复制、LaTeX 与 Mermaid 开关及 H1–H6 平滑层级折叠。
+- **100% 离线杂志级排版**：内置离线 `markdown-it` + `highlight.js` + `KaTeX`（含完整字体）+ `Mermaid`，提供克制编辑级 8 类代码语法色板、**H1–H6 多级标题默认分色与逐级自定义配色**、纯字体引号高亮、极简无内竖线表格、AI 对话视觉分层、**全格式 AI 思考过程自动识别与丝滑折叠**（纯按 Markdown 语法识别 `<think>` / `<details>` / ```` ```thinking ```` / 行首 `>` 引用段落）、**代码块内双指捏合全局缩放字号**、代码自动换行/行号/一键复制、LaTeX 与 Mermaid 开关及 H1–H6 平滑层级折叠。
 - **深度阅读与摘录**：TOC 目录大纲、页内检索、阅读进度记忆、无损 6 色选区高亮与批注、一键摘录转备忘录或待办。
 
 ### 3. 待办清单（Todos）
@@ -97,6 +97,15 @@ export CREAMINI_KEY_PASSWORD="your-key-password"
 ---
 
 ## 更新日志
+
+### v0.1.3
+- **全局搜索全面重构**：精准识别备忘录标题，支持中英文、子串与多词混合检索，消除结果闪退消失问题，搜索栏为刘海屏留足安全间距
+- **定时提醒可靠性深度升级**：支持 Android 14/15 精准闹钟与兜底提醒，修复全天日程与重复日程提醒；时间选择精细到 1 分钟，设置页新增 5 秒测试提醒便于真机自检
+- **AI 记录高亮与批注修复**：支持跨格式、跨段落选中高亮与原地无闪烁更新，点击批注直达原文位置
+- **AI 记录 PDF 导出修复**：修复导出按键无响应问题，完整保留排版并支持公式与代码的矢量打印导出
+- **引号高亮与主题强调色独立解耦**：关闭全 App 强调色同步后立即恢复主题原生配色，引号高亮仍保留所选颜色；`SwitchRow` 改用官方 `toggleable` 语义，开关响应更精准
+- **设备自适应权限引导与文案精简**：非荣耀/华为机型不再显示无关 ROM 设置项；`>` 引用块思考识别改为纯 Markdown 语法描述（仅按 `<think>`、`<details>`、```` ```thinking ```` 与行首 `>` 等格式语法识别，可在设置中开关）
+- **无损继承 v0.1.2 全部数据**：所有备忘录、AI 记录、待办、日程、批注与个性化设置自动完整保留
 
 ### v0.1.2
 - **鲜打香草奶霜主题重塑**：彻底告别原奶油主题偏黄底色，升级为通透奶白 + 燕麦层次 + 焦糖拿铁配色，并同步精调浅色、温润炭黑深色、桌面小组件、启动背景与全应用无脏影卡片质感

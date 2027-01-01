@@ -18,6 +18,7 @@ import com.creamini.core.data.db.TagEntity
 import com.creamini.core.data.db.TodoEntity
 import com.creamini.core.data.db.TodoListEntity
 import com.creamini.core.data.markdown.RichDocConverter
+import com.creamini.core.data.reminder.EventReminderCalculator
 import com.creamini.core.data.reminder.ReminderScheduler
 import com.creamini.core.lunar.RecurrenceCalculator
 import com.creamini.core.model.AiAnnotation
@@ -43,8 +44,10 @@ import com.creamini.core.model.TodoItem
 import com.creamini.core.model.TodoListGroup
 import com.creamini.core.model.TodoPriority
 import com.creamini.core.model.newUuid
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.time.ZoneId
@@ -155,18 +158,37 @@ class NoteRepository @Inject constructor(
         db.noteDao().updateReadProgress(noteId, progress.coerceIn(0f, 1f), anchor)
     }
 
-    suspend fun setPinned(ids: List<String>, pinned: Boolean) = db.noteDao().setPinned(ids, pinned, System.currentTimeMillis())
+    suspend fun setPinned(ids: List<String>, pinned: Boolean) {
+        db.noteDao().setPinned(ids, pinned, System.currentTimeMillis())
+        ids.forEach { id -> db.noteDao().getById(id)?.let { indexNoteForSearch(it) } }
+    }
+
     suspend fun setStarred(id: String, starred: Boolean) = db.noteDao().setStarred(id, starred, System.currentTimeMillis())
-    suspend fun setArchived(ids: List<String>, archived: Boolean) = db.noteDao().setArchived(ids, archived, System.currentTimeMillis())
+
+    suspend fun setArchived(ids: List<String>, archived: Boolean) {
+        db.noteDao().setArchived(ids, archived, System.currentTimeMillis())
+        ids.forEach { id -> db.noteDao().getById(id)?.let { indexNoteForSearch(it) } }
+    }
+
     suspend fun setPrivate(ids: List<String>, isPrivate: Boolean) {
         db.noteDao().setPrivate(ids, isPrivate, System.currentTimeMillis())
         ids.forEach { id -> db.noteDao().getById(id)?.let { indexNoteForSearch(it) } }
     }
-    suspend fun moveToFolder(ids: List<String>, folderId: String?) = db.noteDao().moveToFolder(ids, folderId, System.currentTimeMillis())
-    suspend fun setColor(id: String, colorKey: CardColorKey) = db.noteDao().setColor(id, colorKey.name, System.currentTimeMillis())
+
+    suspend fun moveToFolder(ids: List<String>, folderId: String?) {
+        db.noteDao().moveToFolder(ids, folderId, System.currentTimeMillis())
+        ids.forEach { id -> db.noteDao().getById(id)?.let { indexNoteForSearch(it) } }
+    }
+
+    suspend fun setColor(id: String, colorKey: CardColorKey) {
+        db.noteDao().setColor(id, colorKey.name, System.currentTimeMillis())
+        db.noteDao().getById(id)?.let { indexNoteForSearch(it) }
+    }
+
     suspend fun setSortOrders(orderedIds: List<String>) {
         orderedIds.forEachIndexed { idx, id -> db.noteDao().setSortOrder(id, idx) }
     }
+
     suspend fun softDelete(ids: List<String>) {
         db.noteDao().softDelete(ids, System.currentTimeMillis())
         ids.forEach { id ->
@@ -174,10 +196,12 @@ class NoteRepository @Inject constructor(
             db.searchDao().deleteByKey("AI_CHAT:$id")
         }
     }
+
     suspend fun restoreFromTrash(ids: List<String>) {
         db.noteDao().restoreFromTrash(ids, System.currentTimeMillis())
         ids.forEach { id -> db.noteDao().getById(id)?.let { indexNoteForSearch(it) } }
     }
+
     suspend fun hardDelete(ids: List<String>) {
         db.noteDao().hardDelete(ids)
         ids.forEach { id ->
@@ -186,11 +210,16 @@ class NoteRepository @Inject constructor(
             db.searchDao().deleteByKey("AI_CHAT:$id")
         }
     }
+
     suspend fun purgeExpiredTrash(days: Int = 30): Int {
         val cutoff = System.currentTimeMillis() - days * 86_400_000L
         return db.noteDao().purgeExpiredTrash(cutoff)
     }
-    suspend fun wipeAllPrivateNotes() = db.noteDao().deleteAllPrivateNotes()
+
+    suspend fun wipeAllPrivateNotes() {
+        db.noteDao().deleteAllPrivateNotes()
+        db.searchDao().deletePrivateMeta()
+    }
 
     // Folders & Tags
     fun observeFolders(scope: FolderScope): Flow<List<Folder>> =
@@ -221,10 +250,16 @@ class NoteRepository @Inject constructor(
     }
 
     suspend fun attachTagToNotes(noteIds: List<String>, tagId: String) {
-        noteIds.forEach { db.tagDao().attachTagToNote(NoteTagCrossRef(it, tagId)) }
+        noteIds.forEach { id ->
+            db.tagDao().attachTagToNote(NoteTagCrossRef(id, tagId))
+            db.noteDao().getById(id)?.let { indexNoteForSearch(it) }
+        }
     }
 
-    suspend fun detachTagFromNote(noteId: String, tagId: String) = db.tagDao().detachTagFromNote(noteId, tagId)
+    suspend fun detachTagFromNote(noteId: String, tagId: String) {
+        db.tagDao().detachTagFromNote(noteId, tagId)
+        db.noteDao().getById(noteId)?.let { indexNoteForSearch(it) }
+    }
 
     // Templates
     fun observeTemplates(): Flow<List<NoteTemplate>> = db.noteTemplateDao().observeAll().map { list ->
@@ -315,6 +350,13 @@ class NoteRepository @Inject constructor(
             db.searchDao().deleteByKey(key)
             return
         }
+        val tagNames = db.tagDao().getTagsForNote(note.id).joinToString(" ") { it.name }
+        val effectivePlain = resolveNotePlainText(note)
+        val combinedBody = buildString {
+            if (tagNames.isNotBlank()) append(tagNames).append(' ')
+            if (!note.aiModelTag.isNullOrBlank()) append(note.aiModelTag).append(' ')
+            append(effectivePlain.take(20_000))
+        }
         db.searchDao().replaceIndexItem(
             SearchIndexMetaEntity(
                 itemKey = key,
@@ -322,9 +364,9 @@ class NoteRepository @Inject constructor(
                 itemId = note.id,
                 isPrivate = note.isPrivate,
                 titleTokens = ChineseTokenizer.tokenizeForIndex(note.title),
-                bodyTokens = ChineseTokenizer.tokenizeForIndex(note.plainText.take(20_000)),
+                bodyTokens = ChineseTokenizer.tokenizeForIndex(combinedBody),
                 titleRaw = note.title,
-                snippetSource = note.plainText.take(400),
+                snippetSource = effectivePlain.take(400),
                 colorKey = note.colorKey,
                 aiModelTag = note.aiModelTag,
                 timestampMillis = note.updatedAt
@@ -446,11 +488,13 @@ class TodoRepository @Inject constructor(
 
     suspend fun toggleSubtask(subtask: Subtask) {
         db.todoDao().upsertSubtask(SubtaskEntity(subtask.id, subtask.todoId, subtask.title, !subtask.isCompleted, subtask.sortOrder))
+        db.todoDao().getById(subtask.todoId)?.let { indexTodoForSearch(it) }
     }
 
     suspend fun addSubtask(todoId: String, title: String) {
         val existing = db.todoDao().getSubtasks(todoId)
         db.todoDao().upsertSubtask(SubtaskEntity(newUuid(), todoId, title.trim(), false, existing.size))
+        db.todoDao().getById(todoId)?.let { indexTodoForSearch(it) }
     }
 
     suspend fun deleteSubtask(subtaskId: String) = db.todoDao().deleteSubtask(subtaskId)
@@ -503,6 +547,8 @@ class TodoRepository @Inject constructor(
             db.searchDao().deleteByKey(key)
             return
         }
+        val subtasksText = db.todoDao().getSubtasks(entity.id).joinToString(" ") { it.title }
+        val combinedBody = listOf(entity.notes, subtasksText).filter { it.isNotBlank() }.joinToString(" ")
         db.searchDao().replaceIndexItem(
             SearchIndexMetaEntity(
                 itemKey = key,
@@ -510,9 +556,9 @@ class TodoRepository @Inject constructor(
                 itemId = entity.id,
                 isPrivate = false,
                 titleTokens = ChineseTokenizer.tokenizeForIndex(entity.title),
-                bodyTokens = ChineseTokenizer.tokenizeForIndex(entity.notes),
+                bodyTokens = ChineseTokenizer.tokenizeForIndex(combinedBody),
                 titleRaw = entity.title,
-                snippetSource = entity.notes.take(240),
+                snippetSource = entity.notes.ifBlank { subtasksText }.take(240),
                 colorKey = CardColorKey.DEFAULT.name,
                 aiModelTag = null,
                 timestampMillis = entity.dueAtMillis ?: entity.updatedAt
@@ -590,7 +636,19 @@ class CalendarRepository @Inject constructor(
             reminderScheduler.cancel(remId)
             return
         }
-        val triggerAt = entity.startAtMillis - offset * 60_000L
+        val rule = entity.recurrenceJson?.let {
+            runCatching { json.decodeFromString<RecurrenceRule>(it) }.getOrNull()
+        }
+        val triggerAt = EventReminderCalculator.computeNextTriggerMillis(
+            event = entity,
+            recurrence = rule,
+            nowMillis = System.currentTimeMillis()
+        )
+        if (triggerAt == null) {
+            db.reminderDao().deleteForTarget(ReminderTargetType.EVENT.name, entity.id)
+            reminderScheduler.cancel(remId)
+            return
+        }
         val rem = ReminderEntity(
             id = remId,
             targetType = ReminderTargetType.EVENT.name,
@@ -649,6 +707,225 @@ class CalendarRepository @Inject constructor(
     )
 }
 
+internal fun resolveNotePlainText(note: NoteEntity): String {
+    if (note.plainText.isNotBlank()) return note.plainText
+    if (note.contentRaw.isBlank()) return ""
+    val type = runCatching { NoteType.valueOf(note.type) }.getOrDefault(NoteType.MEMO_RICH)
+    return RichDocConverter.extractPlainText(type, note.contentRaw)
+}
+
+/**
+ * Pure matching, relevance ranking, and smart snippet extraction engine powering [SearchRepository].
+ *
+ * Handles single-char Chinese, multi-char Chinese, space/punctuation-separated CJK phrases
+ * (e.g. "测试笔记" matches "测试 笔记" and "测试-笔记"), English prefixes, mid-word substrings
+ * ("lin" matches "Kotlin"), symbols ("C++", "v0.1.3"), mixed CJK+ASCII, and multi-term queries.
+ */
+object SearchMatchEngine {
+    private val SOFT_SEPARATOR_REGEX = Regex("[\\s\\-_·—–:：,，、。/|()（）\\[\\]【】]+")
+
+    data class MatchEvaluation(
+        val score: Int,
+        val snippet: String
+    )
+
+    fun collapseSeparators(text: String): String =
+        SOFT_SEPARATOR_REGEX.replace(text.lowercase(), "")
+
+    fun evaluate(
+        rawQuery: String,
+        title: String,
+        body: String,
+        tags: List<String> = emptyList(),
+        auxFields: List<String> = emptyList(),
+        snippetPrefixFallback: String? = null
+    ): MatchEvaluation? {
+        val trimmedQuery = rawQuery.trim()
+        if (trimmedQuery.isEmpty()) return null
+
+        val normalizedQuery = trimmedQuery.lowercase()
+        val terms = normalizedQuery.split(Regex("\\s+")).filter { it.isNotBlank() }.distinct()
+        if (terms.isEmpty()) return null
+        val collapsedQuery = collapseSeparators(normalizedQuery)
+        val useCollapsed = collapsedQuery.length >= 2
+
+        val titleLower = title.lowercase()
+        val bodyLower = body.lowercase()
+        val tagsLower = tags.joinToString(" ") { t ->
+            val l = t.lowercase()
+            "$l #$l"
+        }
+        val auxLower = auxFields.joinToString(" ").lowercase()
+        val combinedLower = buildString {
+            append(titleLower)
+            if (auxLower.isNotEmpty()) append('\n').append(auxLower)
+            if (tagsLower.isNotEmpty()) append('\n').append(tagsLower)
+            if (bodyLower.isNotEmpty()) append('\n').append(bodyLower)
+        }
+
+        val allTermsMatch = terms.all { term -> combinedLower.contains(term) }
+        val titleCollapsed = if (useCollapsed) collapseSeparators(titleLower) else ""
+        val bodyCollapsed = if (useCollapsed) collapseSeparators(bodyLower) else ""
+        val auxAndTagsCollapsed = if (useCollapsed) collapseSeparators("$auxLower $tagsLower") else ""
+        val combinedCollapsed = if (useCollapsed) "$titleCollapsed$auxAndTagsCollapsed$bodyCollapsed" else ""
+        val collapsedMatch = useCollapsed && (
+            titleCollapsed.contains(collapsedQuery) ||
+                auxAndTagsCollapsed.contains(collapsedQuery) ||
+                bodyCollapsed.contains(collapsedQuery) ||
+                combinedCollapsed.contains(collapsedQuery)
+            )
+
+        if (!allTermsMatch && !collapsedMatch) return null
+
+        val titleTrimmedLower = titleLower.trim()
+        val titleMatchesAllTerms = terms.all { titleLower.contains(it) }
+        val titleMatchedTermCount = terms.count { titleLower.contains(it) }
+        val auxOrTagMatched = (auxLower.contains(normalizedQuery) || tagsLower.contains(normalizedQuery)) ||
+            (terms.all { auxLower.contains(it) || tagsLower.contains(it) }) ||
+            (useCollapsed && auxAndTagsCollapsed.contains(collapsedQuery))
+        val bodyContainsFull = bodyLower.contains(normalizedQuery) ||
+            (useCollapsed && bodyCollapsed.contains(collapsedQuery))
+
+        val score = when {
+            titleTrimmedLower == normalizedQuery ||
+                (useCollapsed && titleCollapsed.isNotEmpty() && titleCollapsed == collapsedQuery) -> 1000
+
+            titleTrimmedLower.startsWith(normalizedQuery) ||
+                (useCollapsed && titleCollapsed.startsWith(collapsedQuery)) -> 850
+
+            titleLower.contains(normalizedQuery) ||
+                (useCollapsed && titleCollapsed.contains(collapsedQuery)) -> 700
+
+            titleMatchesAllTerms -> 600
+
+            titleMatchedTermCount > 0 -> 500 + (titleMatchedTermCount * 50 / terms.size)
+
+            auxOrTagMatched -> 420
+
+            bodyContainsFull -> 320
+
+            else -> 220
+        }
+
+        val snippet = buildSmartSnippet(
+            rawQuery = trimmedQuery,
+            terms = terms,
+            collapsedQuery = if (useCollapsed) collapsedQuery else "",
+            body = body,
+            tags = tags,
+            auxFields = auxFields,
+            snippetPrefixFallback = snippetPrefixFallback
+        )
+        return MatchEvaluation(score = score, snippet = snippet)
+    }
+
+    private fun buildSmartSnippet(
+        rawQuery: String,
+        terms: List<String>,
+        collapsedQuery: String,
+        body: String,
+        tags: List<String>,
+        auxFields: List<String>,
+        snippetPrefixFallback: String?
+    ): String {
+        val cleanBody = body.replace(Regex("\\s+"), " ").trim()
+        if (cleanBody.isNotEmpty()) {
+            // 1. Direct full-query match in body
+            val fullIdx = cleanBody.indexOf(rawQuery, ignoreCase = true)
+            if (fullIdx >= 0) {
+                return windowAround(cleanBody, fullIdx, rawQuery.length)
+            }
+            // 2. Earliest matching split term in body
+            var earliestIdx = Int.MAX_VALUE
+            var earliestLen = 0
+            for (term in terms) {
+                val idx = cleanBody.indexOf(term, ignoreCase = true)
+                if (idx >= 0 && idx < earliestIdx) {
+                    earliestIdx = idx
+                    earliestLen = term.length
+                }
+            }
+            if (earliestIdx != Int.MAX_VALUE) {
+                return windowAround(cleanBody, earliestIdx, earliestLen)
+            }
+            // 3. Separator-collapsed phrase match inside body
+            if (collapsedQuery.isNotEmpty()) {
+                val range = findCollapsedRangeInSource(cleanBody, collapsedQuery)
+                if (range != null) {
+                    return windowAround(cleanBody, range.first, range.last - range.first + 1)
+                }
+            }
+        }
+
+        // 4. Match came from tag / subtask / location / model or title — show clear context
+        val matchedTag = tags.firstOrNull { tag ->
+            val tLower = tag.lowercase()
+            tLower.contains(rawQuery.lowercase()) ||
+                terms.any { term -> tLower.contains(term.removePrefix("#")) } ||
+                (collapsedQuery.isNotEmpty() && collapseSeparators(tLower).contains(collapsedQuery))
+        }
+        val matchedAux = auxFields.firstOrNull { aux ->
+            val aLower = aux.lowercase()
+            aLower.contains(rawQuery.lowercase()) ||
+                terms.any { aLower.contains(it) } ||
+                (collapsedQuery.isNotEmpty() && collapseSeparators(aLower).contains(collapsedQuery))
+        }
+
+        val contextLabel = when {
+            matchedTag != null -> "#$matchedTag"
+            matchedAux != null -> matchedAux.trim()
+            !snippetPrefixFallback.isNullOrBlank() -> snippetPrefixFallback.trim()
+            else -> null
+        }
+
+        return when {
+            contextLabel != null && cleanBody.isNotEmpty() -> {
+                if (cleanBody.startsWith(contextLabel, ignoreCase = true)) {
+                    cleanBody.take(120)
+                } else {
+                    "$contextLabel · ${cleanBody.take(96)}"
+                }
+            }
+            contextLabel != null -> contextLabel.take(120)
+            else -> cleanBody.take(120)
+        }
+    }
+
+    private fun windowAround(text: String, matchStart: Int, matchLen: Int): String {
+        val start = (matchStart - 28).coerceAtLeast(0)
+        val end = (matchStart + matchLen + 72).coerceAtMost(text.length)
+        val prefix = if (start > 0) "…" else ""
+        val suffix = if (end < text.length) "…" else ""
+        return "$prefix${text.substring(start, end)}$suffix"
+    }
+
+    /**
+     * Finds the inclusive `[start, end]` character index range in [source] whose separator-collapsed
+     * text matches [collapsedQuery] (case-insensitively).
+     */
+    fun findCollapsedRangeInSource(source: String, collapsedQuery: String): IntRange? {
+        if (collapsedQuery.isEmpty() || source.isEmpty()) return null
+        val collapsedChars = StringBuilder(source.length)
+        val indexMap = IntArray(source.length)
+        var mappedLen = 0
+        for (i in source.indices) {
+            val ch = source[i]
+            if (!isSoftSeparatorChar(ch)) {
+                collapsedChars.append(ch.lowercaseChar())
+                indexMap[mappedLen++] = i
+            }
+        }
+        val idx = collapsedChars.indexOf(collapsedQuery)
+        if (idx < 0 || idx + collapsedQuery.length - 1 >= mappedLen) return null
+        return indexMap[idx]..indexMap[idx + collapsedQuery.length - 1]
+    }
+
+    private fun isSoftSeparatorChar(ch: Char): Boolean {
+        if (ch.isWhitespace()) return true
+        return ch in "-_·—–:：,，、。/|()（）[]【】"
+    }
+}
+
 @Singleton
 class SearchRepository @Inject constructor(
     private val db: CreaminiDatabase
@@ -664,72 +941,271 @@ class SearchRepository @Inject constructor(
 
     suspend fun clearHistory() = db.searchDao().clearHistory()
 
-    suspend fun search(filter: SearchFilter, searchPrivateOnly: Boolean = false): List<SearchResultItem> {
-        val ftsQuery = ChineseTokenizer.buildFtsQuery(filter.query)
-        val rawHits = if (ftsQuery.isNotBlank()) {
-            db.searchDao().searchFts(ftsQuery, includePrivateOnly = searchPrivateOnly)
-        } else {
-            emptyList()
-        }
+    /**
+     * Rebuilds `search_index_meta` (and Room's FTS4 virtual table via triggers) from all live
+     * non-deleted Notes, Todos, and Calendar Events. Safe to call at startup, after backup restore,
+     * and after WebDAV sync.
+     */
+    suspend fun rebuildSearchIndex() = withContext(Dispatchers.IO) {
+        val allTagsById = db.tagDao().getAll().associateBy { it.id }
+        val noteTagsByNoteId = db.tagDao().getAllNoteTags().groupBy({ it.noteId }, { it.tagId })
+        val subtasksByTodoId = db.todoDao().getAllSubtasks().groupBy { it.todoId }
+        val todoListColorById = db.todoDao().getAllLists().associate { it.id to it.colorKey }
 
-        val noteCache = if (rawHits.any { it.itemType == LinkItemType.MEMO.name || it.itemType == LinkItemType.AI_CHAT.name }) {
-            db.noteDao().getAllRaw().associateBy { it.id }
-        } else {
-            emptyMap()
-        }
-        val noteTagsMap = if (filter.tagIds.isNotEmpty()) {
-            db.tagDao().getAllNoteTags().groupBy({ it.noteId }, { it.tagId })
-        } else {
-            emptyMap()
-        }
+        val metaItems = mutableListOf<SearchIndexMetaEntity>()
 
-        val colorFilter = filter.colorKey
-        val aiModelFilter = filter.aiModelTag
-        val fromMillisFilter = filter.fromMillis
-        val toMillisFilter = filter.toMillis
-        val folderFilter = filter.folderId
-
-        return rawHits.mapNotNull { hit ->
-            val type = runCatching { LinkItemType.valueOf(hit.itemType) }.getOrNull() ?: return@mapNotNull null
-            if (type !in filter.targetTypes) return@mapNotNull null
-            if (colorFilter != null && hit.colorKey != colorFilter.name) return@mapNotNull null
-            if (aiModelFilter != null && hit.aiModelTag != aiModelFilter) return@mapNotNull null
-            if (fromMillisFilter != null && hit.timestampMillis < fromMillisFilter) return@mapNotNull null
-            if (toMillisFilter != null && hit.timestampMillis > toMillisFilter) return@mapNotNull null
-
-            if (type == LinkItemType.MEMO || type == LinkItemType.AI_CHAT) {
-                val note = noteCache[hit.itemId] ?: return@mapNotNull null
-                if (folderFilter != null && note.folderId != folderFilter) return@mapNotNull null
-                if (filter.tagIds.isNotEmpty()) {
-                    val attached = noteTagsMap[note.id].orEmpty().toSet()
-                    if (filter.tagIds.none { it in attached }) return@mapNotNull null
-                }
-                if (filter.onlyWithImages && !note.hasImage) return@mapNotNull null
-                if (filter.onlyWithAudio && !note.hasAudio) return@mapNotNull null
-                if (filter.onlyWithSketch && !note.hasSketch) return@mapNotNull null
-                if (filter.onlyWithAttachment && !note.hasAttachment) return@mapNotNull null
+        for (note in db.noteDao().getAllRaw()) {
+            if (note.deletedAt != null) continue
+            val itemType = if (note.type == NoteType.AI_CHAT.name) LinkItemType.AI_CHAT.name else LinkItemType.MEMO.name
+            val tagNames = noteTagsByNoteId[note.id].orEmpty()
+                .mapNotNull { allTagsById[it]?.name }
+                .joinToString(" ")
+            val plain = resolveNotePlainText(note)
+            val combinedBody = buildString {
+                if (tagNames.isNotBlank()) append(tagNames).append(' ')
+                if (!note.aiModelTag.isNullOrBlank()) append(note.aiModelTag).append(' ')
+                append(plain.take(20_000))
             }
-
-            SearchResultItem(
-                itemType = type,
-                itemId = hit.itemId,
-                title = hit.titleRaw.ifBlank { "(无标题)" },
-                snippet = extractMatchSnippet(hit.snippetSource, filter.query),
-                colorKey = runCatching { CardColorKey.valueOf(hit.colorKey) }.getOrDefault(CardColorKey.DEFAULT),
-                aiModelTag = hit.aiModelTag,
-                timestampMillis = hit.timestampMillis
+            metaItems.add(
+                SearchIndexMetaEntity(
+                    itemKey = "$itemType:${note.id}",
+                    itemType = itemType,
+                    itemId = note.id,
+                    isPrivate = note.isPrivate,
+                    titleTokens = ChineseTokenizer.tokenizeForIndex(note.title),
+                    bodyTokens = ChineseTokenizer.tokenizeForIndex(combinedBody),
+                    titleRaw = note.title,
+                    snippetSource = plain.take(400),
+                    colorKey = note.colorKey,
+                    aiModelTag = note.aiModelTag,
+                    timestampMillis = note.updatedAt
+                )
             )
         }
+
+        for (todo in db.todoDao().getAllRaw()) {
+            if (todo.deletedAt != null) continue
+            val subtasksText = subtasksByTodoId[todo.id].orEmpty().joinToString(" ") { it.title }
+            val combinedBody = listOf(todo.notes, subtasksText).filter { it.isNotBlank() }.joinToString(" ")
+            val colorKey = todo.listId?.let { todoListColorById[it] } ?: CardColorKey.DEFAULT.name
+            metaItems.add(
+                SearchIndexMetaEntity(
+                    itemKey = "TODO:${todo.id}",
+                    itemType = LinkItemType.TODO.name,
+                    itemId = todo.id,
+                    isPrivate = false,
+                    titleTokens = ChineseTokenizer.tokenizeForIndex(todo.title),
+                    bodyTokens = ChineseTokenizer.tokenizeForIndex(combinedBody),
+                    titleRaw = todo.title,
+                    snippetSource = todo.notes.ifBlank { subtasksText }.take(240),
+                    colorKey = colorKey,
+                    aiModelTag = null,
+                    timestampMillis = todo.dueAtMillis ?: todo.updatedAt
+                )
+            )
+        }
+
+        for (event in db.calendarEventDao().getAllRaw()) {
+            if (event.deletedAt != null) continue
+            metaItems.add(
+                SearchIndexMetaEntity(
+                    itemKey = "EVENT:${event.id}",
+                    itemType = LinkItemType.EVENT.name,
+                    itemId = event.id,
+                    isPrivate = false,
+                    titleTokens = ChineseTokenizer.tokenizeForIndex(event.title),
+                    bodyTokens = ChineseTokenizer.tokenizeForIndex("${event.location} ${event.description}"),
+                    titleRaw = event.title,
+                    snippetSource = "${event.location} ${event.description}".trim().take(240),
+                    colorKey = event.colorKey,
+                    aiModelTag = null,
+                    timestampMillis = event.startAtMillis
+                )
+            )
+        }
+
+        db.searchDao().replaceAllMeta(metaItems)
     }
 
-    private fun extractMatchSnippet(source: String, query: String): String {
-        if (source.isBlank()) return ""
-        val idx = source.indexOf(query.trim(), ignoreCase = true)
-        if (idx < 0) return source.take(120)
-        val start = (idx - 28).coerceAtLeast(0)
-        val end = (idx + query.length + 72).coerceAtMost(source.length)
-        val prefix = if (start > 0) "…" else ""
-        val suffix = if (end < source.length) "…" else ""
-        return "$prefix${source.substring(start, end)}$suffix"
-    }
+    /**
+     * Live, zero-miss global search across Memos, AI Chats, Todos, and Calendar Events.
+     * Always executes on [Dispatchers.IO], strictly enforces [searchPrivateOnly] vault isolation,
+     * and ranks exact/prefix/substring title hits above body hits.
+     */
+    suspend fun search(filter: SearchFilter, searchPrivateOnly: Boolean = false): List<SearchResultItem> =
+        withContext(Dispatchers.IO) {
+            val rawQuery = filter.query.trim()
+            if (rawQuery.isEmpty() || filter.targetTypes.isEmpty()) return@withContext emptyList()
+
+            val colorFilter = filter.colorKey
+            val aiModelFilter = filter.aiModelTag?.trim()?.takeIf { it.isNotEmpty() }
+            val fromMillisFilter = filter.fromMillis
+            val toMillisFilter = filter.toMillis
+            val folderFilter = filter.folderId
+            val hasMediaFilter = filter.onlyWithImages || filter.onlyWithAudio ||
+                filter.onlyWithSketch || filter.onlyWithAttachment
+
+            val wantNotes = LinkItemType.MEMO in filter.targetTypes || LinkItemType.AI_CHAT in filter.targetTypes
+            val wantTodos = !searchPrivateOnly && LinkItemType.TODO in filter.targetTypes &&
+                aiModelFilter == null && folderFilter == null && !hasMediaFilter
+            val wantEvents = !searchPrivateOnly && LinkItemType.EVENT in filter.targetTypes &&
+                aiModelFilter == null && folderFilter == null && filter.tagIds.isEmpty() && !hasMediaFilter
+
+            val allTagsById = if (wantNotes || wantTodos) {
+                db.tagDao().getAll().associateBy { it.id }
+            } else {
+                emptyMap()
+            }
+
+            data class ScoredHit(val score: Int, val item: SearchResultItem)
+            val hits = mutableListOf<ScoredHit>()
+
+            if (wantNotes) {
+                val noteTagsByNoteId = db.tagDao().getAllNoteTags().groupBy({ it.noteId }, { it.tagId })
+                val notes = db.noteDao().getAllRaw()
+                for (note in notes) {
+                    if (note.deletedAt != null) continue
+                    if (note.isPrivate != searchPrivateOnly) continue
+
+                    val itemType = if (note.type == NoteType.AI_CHAT.name) {
+                        LinkItemType.AI_CHAT
+                    } else {
+                        LinkItemType.MEMO
+                    }
+                    if (itemType !in filter.targetTypes) continue
+                    if (colorFilter != null && note.colorKey != colorFilter.name) continue
+                    if (aiModelFilter != null &&
+                        (note.aiModelTag == null || !note.aiModelTag.equals(aiModelFilter, ignoreCase = true))
+                    ) {
+                        continue
+                    }
+                    if (folderFilter != null && note.folderId != folderFilter) continue
+                    if (fromMillisFilter != null && note.updatedAt < fromMillisFilter) continue
+                    if (toMillisFilter != null && note.updatedAt > toMillisFilter) continue
+                    if (filter.onlyWithImages && !note.hasImage) continue
+                    if (filter.onlyWithAudio && !note.hasAudio) continue
+                    if (filter.onlyWithSketch && !note.hasSketch) continue
+                    if (filter.onlyWithAttachment && !note.hasAttachment) continue
+
+                    val attachedTagIds = noteTagsByNoteId[note.id].orEmpty()
+                    if (filter.tagIds.isNotEmpty() && filter.tagIds.none { it in attachedTagIds }) {
+                        continue
+                    }
+                    val attachedTagNames = attachedTagIds.mapNotNull { allTagsById[it]?.name }
+                    val plainBody = resolveNotePlainText(note)
+                    val aux = listOfNotNull(note.aiModelTag?.takeIf { it.isNotBlank() })
+
+                    val evaluation = SearchMatchEngine.evaluate(
+                        rawQuery = rawQuery,
+                        title = note.title,
+                        body = plainBody,
+                        tags = attachedTagNames,
+                        auxFields = aux
+                    ) ?: continue
+
+                    hits.add(
+                        ScoredHit(
+                            score = evaluation.score,
+                            item = SearchResultItem(
+                                itemType = itemType,
+                                itemId = note.id,
+                                title = note.title.trim(),
+                                snippet = evaluation.snippet,
+                                colorKey = runCatching { CardColorKey.valueOf(note.colorKey) }
+                                    .getOrDefault(CardColorKey.DEFAULT),
+                                aiModelTag = note.aiModelTag,
+                                timestampMillis = note.updatedAt
+                            )
+                        )
+                    )
+                }
+            }
+
+            if (wantTodos) {
+                val todoListsById = db.todoDao().getAllLists().associateBy { it.id }
+                val subtasksByTodoId = db.todoDao().getAllSubtasks().groupBy { it.todoId }
+                val todoTagsByTodoId = db.tagDao().getAllTodoTags().groupBy({ it.todoId }, { it.tagId })
+                val todos = db.todoDao().getAllRaw()
+                for (todo in todos) {
+                    if (todo.deletedAt != null) continue
+                    val listColorKey = todo.listId?.let { todoListsById[it]?.colorKey } ?: CardColorKey.DEFAULT.name
+                    if (colorFilter != null && listColorKey != colorFilter.name) continue
+                    val ts = todo.dueAtMillis ?: todo.updatedAt
+                    if (fromMillisFilter != null && ts < fromMillisFilter) continue
+                    if (toMillisFilter != null && ts > toMillisFilter) continue
+
+                    val attachedTagIds = todoTagsByTodoId[todo.id].orEmpty()
+                    if (filter.tagIds.isNotEmpty() && filter.tagIds.none { it in attachedTagIds }) {
+                        continue
+                    }
+                    val attachedTagNames = attachedTagIds.mapNotNull { allTagsById[it]?.name }
+                    val subtaskTitles = subtasksByTodoId[todo.id].orEmpty().map { it.title }
+                    val formattedSubtasks = subtaskTitles.map { "☑ $it" }
+
+                    val evaluation = SearchMatchEngine.evaluate(
+                        rawQuery = rawQuery,
+                        title = todo.title,
+                        body = todo.notes,
+                        tags = attachedTagNames,
+                        auxFields = formattedSubtasks
+                    ) ?: continue
+
+                    hits.add(
+                        ScoredHit(
+                            score = evaluation.score,
+                            item = SearchResultItem(
+                                itemType = LinkItemType.TODO,
+                                itemId = todo.id,
+                                title = todo.title.trim(),
+                                snippet = evaluation.snippet,
+                                colorKey = runCatching { CardColorKey.valueOf(listColorKey) }
+                                    .getOrDefault(CardColorKey.DEFAULT),
+                                aiModelTag = null,
+                                timestampMillis = ts
+                            )
+                        )
+                    )
+                }
+            }
+
+            if (wantEvents) {
+                val events = db.calendarEventDao().getAllRaw()
+                for (event in events) {
+                    if (event.deletedAt != null) continue
+                    if (colorFilter != null && event.colorKey != colorFilter.name) continue
+                    if (fromMillisFilter != null && event.startAtMillis < fromMillisFilter) continue
+                    if (toMillisFilter != null && event.startAtMillis > toMillisFilter) continue
+
+                    val aux = listOfNotNull(event.location.takeIf { it.isNotBlank() })
+                    val evaluation = SearchMatchEngine.evaluate(
+                        rawQuery = rawQuery,
+                        title = event.title,
+                        body = event.description,
+                        auxFields = aux,
+                        snippetPrefixFallback = event.location.takeIf { it.isNotBlank() }
+                    ) ?: continue
+
+                    hits.add(
+                        ScoredHit(
+                            score = evaluation.score,
+                            item = SearchResultItem(
+                                itemType = LinkItemType.EVENT,
+                                itemId = event.id,
+                                title = event.title.trim(),
+                                snippet = evaluation.snippet,
+                                colorKey = runCatching { CardColorKey.valueOf(event.colorKey) }
+                                    .getOrDefault(CardColorKey.AMBER),
+                                aiModelTag = null,
+                                timestampMillis = event.startAtMillis
+                            )
+                        )
+                    )
+                }
+            }
+
+            hits.sortedWith(
+                compareByDescending<ScoredHit> { it.score }
+                    .thenByDescending { it.item.timestampMillis }
+            ).take(200).map { it.item }
+        }
 }

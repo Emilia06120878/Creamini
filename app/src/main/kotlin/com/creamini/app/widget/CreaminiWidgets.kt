@@ -35,9 +35,10 @@ import androidx.glance.unit.ColorProvider
 import com.creamini.app.MainActivity
 import com.creamini.core.data.db.CreaminiDatabase
 import com.creamini.core.data.prefs.PreferencesRepository
+import com.creamini.core.designsystem.theme.ResolvedTheme
+import com.creamini.core.designsystem.theme.resolveHighlightPalette
+import com.creamini.core.designsystem.theme.resolveTheme
 import com.creamini.core.model.AppPreferences
-import com.creamini.core.model.DayThemePreference
-import com.creamini.core.model.ThemeMode
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.android.EntryPointAccessors
@@ -65,33 +66,38 @@ private data class WidgetPalette(
 private fun resolveWidgetPalette(prefs: AppPreferences, context: Context): WidgetPalette {
     val night = (context.resources.configuration.uiMode and
         android.content.res.Configuration.UI_MODE_NIGHT_MASK) == android.content.res.Configuration.UI_MODE_NIGHT_YES
-    val resolved = when (prefs.themeMode) {
-        ThemeMode.CREAM -> "CREAM"
-        ThemeMode.LIGHT -> "LIGHT"
-        ThemeMode.DARK -> "DARK"
-        ThemeMode.SYSTEM -> if (night) "DARK" else if (prefs.dayThemePreference == DayThemePreference.CREAM) "CREAM" else "LIGHT"
+    val resolved = resolveTheme(prefs.themeMode, prefs.dayThemePreference, night)
+    val basePrimary = when (resolved) {
+        ResolvedTheme.DARK -> Color(0xFFDFB16B)
+        ResolvedTheme.LIGHT -> Color(0xFF4A6FA5)
+        ResolvedTheme.CREAM -> Color(0xFFBF7E45)
+    }
+    val effectivePrimary = if (prefs.applyHighlightAsAppAccent) {
+        resolveHighlightPalette(prefs.highlightColorKey, resolved).accentPrimary
+    } else {
+        basePrimary
     }
     return when (resolved) {
-        "DARK" -> WidgetPalette(
+        ResolvedTheme.DARK -> WidgetPalette(
             bg = Color(0xFF131316),
             surface = Color(0xFF1C1C21),
             text = Color(0xFFECEEF2),
             muted = Color(0xFF9B9FA9),
-            primary = Color(0xFFDFB16B)
+            primary = effectivePrimary
         )
-        "LIGHT" -> WidgetPalette(
+        ResolvedTheme.LIGHT -> WidgetPalette(
             bg = Color(0xFFF7F8FA),
             surface = Color(0xFFFFFFFF),
             text = Color(0xFF181C24),
             muted = Color(0xFF667085),
-            primary = Color(0xFF4A6FA5)
+            primary = effectivePrimary
         )
-        else -> WidgetPalette(
+        ResolvedTheme.CREAM -> WidgetPalette(
             bg = Color(0xFFFAF6F0),
             surface = Color(0xFFFFFEFA),
             text = Color(0xFF2E2620),
             muted = Color(0xFF7B6F63),
-            primary = Color(0xFFBF7E45)
+            primary = effectivePrimary
         )
     }
 }

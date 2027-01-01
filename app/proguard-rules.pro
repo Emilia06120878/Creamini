@@ -1,6 +1,7 @@
 -keepattributes *Annotation*, Signature, InnerClasses, EnclosingMethod, SourceFile, LineNumberTable
 -keep class com.creamini.core.model.** { *; }
 -keep class com.creamini.core.data.db.** { *; }
+-keep class com.creamini.core.data.reminder.** { *; }
 -keep class com.creamini.core.data.sync.** { *; }
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;

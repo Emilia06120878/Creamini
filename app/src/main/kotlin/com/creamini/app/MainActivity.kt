@@ -110,12 +110,12 @@ class MainActivity : AppCompatActivity() {
                 if (showShield) {
                     PrivacyShieldOverlay(
                         bgColor = when (resolved) {
-                            ResolvedTheme.CREAM -> Color(0xFFFDF6DF)
+                            ResolvedTheme.CREAM -> Color(0xFFFAF6F0)
                             ResolvedTheme.LIGHT -> Color(0xFFF7F8FA)
-                            ResolvedTheme.DARK -> Color(0xFF121214)
+                            ResolvedTheme.DARK -> Color(0xFF131316)
                         },
                         textColor = when (resolved) {
-                            ResolvedTheme.CREAM -> Color(0xFF3A2E21)
+                            ResolvedTheme.CREAM -> Color(0xFF2E2620)
                             ResolvedTheme.LIGHT -> Color(0xFF181C24)
                             ResolvedTheme.DARK -> Color(0xFFECEEF2)
                         },
@@ -123,9 +123,9 @@ class MainActivity : AppCompatActivity() {
                             resolveHighlightPalette(prefs.highlightColorKey, resolved).accentPrimary
                         } else {
                             when (resolved) {
-                                ResolvedTheme.CREAM -> Color(0xFFB8791E)
+                                ResolvedTheme.CREAM -> Color(0xFFBF7E45)
                                 ResolvedTheme.LIGHT -> Color(0xFF4A6FA5)
-                                ResolvedTheme.DARK -> Color(0xFFD9A75A)
+                                ResolvedTheme.DARK -> Color(0xFFDFB16B)
                             }
                         },
                         subtitle = if (isEnglish) "Privacy protection is active" else "已开启后台隐私保护"

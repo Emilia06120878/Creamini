@@ -38,8 +38,6 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Event
 import androidx.compose.material.icons.filled.Forum
-import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Schedule
@@ -60,7 +58,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -113,7 +110,6 @@ fun FirstLaunchPermissionSheet(
     val lifecycleOwner = LocalLifecycleOwner.current
 
     var refreshTick by remember { mutableIntStateOf(0) }
-    var showOemSection by remember { mutableStateOf(false) }
 
     val health = remember(refreshTick, batteryManuallyConfirmed) {
         reminderScheduler.checkHealth(batteryManuallyConfirmed = batteryManuallyConfirmed)
@@ -245,12 +241,16 @@ fun FirstLaunchPermissionSheet(
 
                 Spacer(Modifier.height(12.dp))
 
-                // 3. Battery Optimization Whitelist
+                // 3. Battery Optimization Whitelist (OEM helpers only on Honor / Huawei ROMs)
                 PermissionCard(
                     icon = { Icon(Icons.Default.Star, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp)) },
-                    title = s.tr("电池优化白名单（荣耀/国产机型特别适配）", "Battery Whitelist (Honor & OEM Ready)"),
+                    title = if (health.isHonorOrHuaweiRom) {
+                        s.tr("电池优化白名单（荣耀/华为特别适配）", "Battery Whitelist (Honor & Huawei Ready)")
+                    } else {
+                        s.tr("电池优化白名单", "Battery Optimization Exemption")
+                    },
                     subtitle = s.tr("防止系统在后台清理 Creamini，保证跨重启的长效提醒", "Keep Creamini alive in the background for dependable reminders"),
-                    granted = health.isBatteryEffectivelyAllowed
+                    granted = if (health.isHonorOrHuaweiRom) health.isBatteryEffectivelyAllowed else health.ignoringBatteryOptimizations
                 ) {
                     Button(
                         onClick = {
@@ -263,18 +263,15 @@ fun FirstLaunchPermissionSheet(
                         Text(s.tr("一键申请忽略电池优化", "Request Battery Exemption"), style = MaterialTheme.typography.labelLarge)
                     }
 
-                    Spacer(Modifier.height(6.dp))
-
                     if (health.isHonorOrHuaweiRom) {
+                        Spacer(Modifier.height(6.dp))
                         Text(
                             text = s.tr("检测到荣耀 / 华为设备（${health.deviceManufacturer}），建议同时检查下方应用启动管理。", "Honor / Huawei device detected (${health.deviceManufacturer}). Check App Launch settings below too."),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(vertical = 4.dp)
                         )
-                    }
 
-                    if (health.isHonorOrHuaweiRom || showOemSection) {
                         Spacer(Modifier.height(4.dp))
                         OutlinedButton(
                             onClick = { startIntentSafely(context, reminderScheduler.buildOemBackgroundLaunchIntent()) },
@@ -301,56 +298,38 @@ fun FirstLaunchPermissionSheet(
                                 color = hl.ink
                             )
                         }
-                    } else {
-                        TextButton(
-                            onClick = { showOemSection = true },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
-                                text = s.tr("国产机型显示更多后台设置", "Show more OEM background settings"),
-                                style = MaterialTheme.typography.labelMedium
-                            )
-                            Icon(Icons.Default.KeyboardArrowDown, contentDescription = null, modifier = Modifier.size(16.dp))
-                        }
-                    }
 
-                    if (showOemSection && !health.isHonorOrHuaweiRom) {
-                        TextButton(onClick = { showOemSection = false }, modifier = Modifier.fillMaxWidth()) {
-                            Text(s.tr("收起", "Collapse"), style = MaterialTheme.typography.labelSmall)
-                            Icon(Icons.Default.KeyboardArrowUp, contentDescription = null, modifier = Modifier.size(14.dp))
-                        }
-                    }
-
-                    HorizontalDivider(
-                        modifier = Modifier.padding(vertical = 6.dp),
-                        color = MaterialTheme.colorScheme.outlineVariant
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                            Text(
-                                text = s.tr("我已在系统管家中放行", "I've allowed it in Phone Manager"),
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Medium,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = if (health.batteryManuallyConfirmed) {
-                                    s.tr("已手动确认放行，状态已点亮 ✓", "Manually confirmed — marked as allowed ✓")
-                                } else {
-                                    s.tr("确认后上方状态将立即变绿", "Checking this turns battery status green immediately")
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = batteryManuallyConfirmed || health.batteryManuallyConfirmed,
-                            onCheckedChange = { checked -> onConfirmBatteryManually(checked) }
+                        HorizontalDivider(
+                            modifier = Modifier.padding(vertical = 10.dp),
+                            color = MaterialTheme.colorScheme.outlineVariant
                         )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                Text(
+                                    text = s.tr("我已在系统管家中放行", "I've allowed it in Phone Manager"),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = if (health.batteryManuallyConfirmed) {
+                                        s.tr("已手动确认放行，状态已点亮 ✓", "Manually confirmed — marked as allowed ✓")
+                                    } else {
+                                        s.tr("确认后上方状态将立即变绿", "Checking this turns battery status green immediately")
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = batteryManuallyConfirmed || health.batteryManuallyConfirmed,
+                                onCheckedChange = { checked -> onConfirmBatteryManually(checked) }
+                            )
+                        }
                     }
                 }
 
@@ -460,7 +439,7 @@ private fun PermissionStatusBadge(granted: Boolean) {
 }
 
 /**
- * v0.1.2 What's New dialog — concise, warm bilingual release notes.
+ * v0.1.3 What's New dialog — concise, warm bilingual release notes.
  */
 @Composable
 fun WhatsNewChangelogDialog(onDismiss: () -> Unit) {
@@ -469,50 +448,58 @@ fun WhatsNewChangelogDialog(onDismiss: () -> Unit) {
 
     val items = listOf(
         ChangelogItem(
-            emoji = "🍦",
-            title = s.tr("鲜打香草奶霜主题重塑", "Whipped Vanilla Cream Redesign"),
+            emoji = "🔍",
+            title = s.tr("全局搜索全面重构", "Global Search Rebuilt"),
             body = s.tr(
-                "告别偏黄底色，全面调优奶白与燕麦层次，并柔化三套主题卡片与边框质感。",
-                "Farewell to yellow-tinted backgrounds — rebalanced cream & oat layers with softer cards and borders across all three themes."
+                "完美识别备忘录标题，支持中英文、子串与多词混合检索，告别结果闪退消失；搜索栏为刘海屏留足安全间距。",
+                "Accurately matches memo titles with Chinese/English substring and multi-word search, eliminates flickering results, and adds safe cutout spacing for the search bar."
             )
         ),
         ChangelogItem(
-            emoji = "🫧",
-            title = s.tr("丝滑跟手交互全面升级", "Silky Finger-Tracking Gestures"),
+            emoji = "🔔",
+            title = s.tr("定时提醒可靠性深度升级", "Deeper Reminder Reliability"),
             body = s.tr(
-                "日历月/周跟手平移翻页、连续跟手展开/收起、日/周轴与迷你选择器跟手滑，及全应用流式重排与柔和转场。",
-                "Finger-tracking calendar month/week paging, continuous drag collapse/expand, scrubbing day/week timelines and mini pickers, plus fluid list reordering and gentle transitions app-wide."
+                "支持 Android 14/15 精准闹钟与兜底提醒，修复全天与重复日程提醒；新增 1 分钟精细调时与设置页 5 秒测试提醒。",
+                "Android 14/15 exact alarms with fallback delivery, fixed all-day and recurring event reminders, plus 1-minute time tuning and a 5-second test reminder in Settings."
             )
         ),
         ChangelogItem(
-            emoji = "🧠",
-            title = s.tr("全格式 AI 思考折叠与代码块双指缩放", "Universal AI Thinking Folding & Code Pinch-Zoom"),
+            emoji = "🖍️",
+            title = s.tr("AI 记录高亮与批注修复", "AI Chat Highlights & Annotations Fixed"),
             body = s.tr(
-                "识别各类 AI 导出的思考过程并丝滑折叠；代码块内双指捏合全局缩放字号并自动记住。",
-                "Detects thinking traces from every AI export and folds them smoothly; pinch inside code blocks to zoom code font size globally with automatic memory."
+                "支持跨格式、跨段落选中高亮并原地无闪烁更新；点击批注即可直达原文位置。",
+                "Cross-format, cross-paragraph selection highlights update in place without flicker, and tapping an annotation jumps straight to its source text."
             )
         ),
         ChangelogItem(
-            emoji = "✨",
-            title = s.tr("Markdown 杂志级排版美化", "Editorial Markdown Aesthetics"),
+            emoji = "📄",
+            title = s.tr("AI 记录 PDF 导出修复", "AI Chat PDF Export Fixed"),
             body = s.tr(
-                "引号改为纯字体高亮（无气泡框）、克制编辑级 8 类代码语法配色、极简表格、AI 对话分层与美化任务清单。",
-                "Quotes become pure typographic highlights (no bubbles), restrained editorial 8-tone code syntax colors, minimal tables, layered AI chats, and refined task lists."
+                "修复导出按键无响应问题，完整保留排版并支持公式与代码矢量打印导出。",
+                "Fixes unresponsive export buttons with complete layout preserved and vector printing for math formulas and code blocks."
             )
         ),
         ChangelogItem(
-            emoji = "🎉",
-            title = s.tr("Creamini 彩蛋升级", "Upgraded Creamini Easter Egg"),
+            emoji = "🎨",
+            title = s.tr("引号高亮与主题强调色独立解耦", "Decoupled Quote Highlight & App Accent"),
             body = s.tr(
-                "点击爆出柔和彩纸与纯色不透明治愈气泡，长按触发手机实体震动，统计页焕新为真实 App 图标。",
-                "Taps burst soft confetti and opaque pastel healing bubbles, long-press triggers real haptic vibration, and the stats page now shows the real app icon."
+                "关闭全 App 强调色同步后立即恢复主题原生配色，引号仍保留所选高亮色，开关响应更精准。",
+                "Turning off app-wide accent sync immediately restores the theme's native colors while quotes keep your chosen highlight, with crisper toggle response."
+            )
+        ),
+        ChangelogItem(
+            emoji = "📱",
+            title = s.tr("设备自适应权限引导与文案精简", "Device-Aware Permissions & Cleaner Copy"),
+            body = s.tr(
+                "非荣耀/华为机型不再显示无关 ROM 设置；Markdown `>` 引用块思考识别描述去品牌化。",
+                "Non-Honor/Huawei phones no longer see irrelevant ROM settings, and Markdown > blockquote thinking detection copy is purely format-based."
             )
         ),
         ChangelogItem(
             emoji = "🛡️",
-            title = s.tr("无损继承 v0.1.1 数据", "Lossless Upgrade from v0.1.1"),
+            title = s.tr("无损继承 v0.1.2 全部数据", "Lossless Upgrade from v0.1.2"),
             body = s.tr(
-                "所有备忘录、AI 记录、待办、日程、批注与个性化设置自动保留。",
+                "所有备忘录、AI 记录、待办、日程、批注与个性化设置自动完整保留。",
                 "Every memo, AI chat, todo, event, annotation and personalization setting is preserved automatically."
             )
         )
@@ -525,7 +512,7 @@ fun WhatsNewChangelogDialog(onDismiss: () -> Unit) {
         title = {
             Column {
                 Text(
-                    text = "Creamini v0.1.2",
+                    text = "Creamini v0.1.3",
                     style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurface

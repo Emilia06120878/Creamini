@@ -5,6 +5,7 @@ import com.creamini.core.data.db.CreaminiDatabase
 import com.creamini.core.data.db.NoteEntity
 import com.creamini.core.data.db.SyncStateEntity
 import com.creamini.core.data.markdown.RichDocConverter
+import com.creamini.core.data.repo.SearchRepository
 import com.creamini.core.model.NoteType
 import com.creamini.core.model.SyncMode
 import com.creamini.core.model.newUuid
@@ -88,6 +89,7 @@ object ThreeWayMergeLogic {
 class ThreeWaySyncEngine @Inject constructor(
     private val database: CreaminiDatabase,
     private val webDavClient: WebDavClient,
+    private val searchRepository: SearchRepository,
     private val json: Json
 ) {
     private val deviceLabel: String
@@ -223,6 +225,10 @@ class ThreeWaySyncEngine @Inject constructor(
         )
         val manifestBytes = encodePayload(json.encodeToString(nextManifest).toByteArray(Charsets.UTF_8), mode, e2ePassphrase)
         webDavClient.putBytes(config, manifestPath, manifestBytes, "application/json")
+
+        if (pulled > 0 || conflicts > 0) {
+            runCatching { searchRepository.rebuildSearchIndex() }
+        }
 
         return SyncReport(
             pushedCount = pushed,

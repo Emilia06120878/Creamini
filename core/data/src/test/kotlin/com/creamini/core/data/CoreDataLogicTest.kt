@@ -1,10 +1,25 @@
 package com.creamini.core.data
 
+import android.content.Context
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.creamini.core.data.db.CalendarEventEntity
 import com.creamini.core.data.db.ChineseTokenizer
+import com.creamini.core.data.db.CreaminiDatabase
+import com.creamini.core.data.db.NoteEntity
+import com.creamini.core.data.db.NoteTagCrossRef
+import com.creamini.core.data.db.ReminderEntity
+import com.creamini.core.data.db.SubtaskEntity
+import com.creamini.core.data.db.TagEntity
+import com.creamini.core.data.db.TodoEntity
 import com.creamini.core.data.di.DataModule
 import com.creamini.core.data.markdown.MarkdownImportUtils
 import com.creamini.core.data.markdown.RichDocConverter
+import com.creamini.core.data.reminder.EventReminderCalculator
 import com.creamini.core.data.reminder.ReminderHealthStatus
+import com.creamini.core.data.reminder.ReminderScheduler
+import com.creamini.core.data.repo.SearchMatchEngine
+import com.creamini.core.data.repo.SearchRepository
 import com.creamini.core.data.sync.MergeDecision
 import com.creamini.core.data.sync.SyncCrypto
 import com.creamini.core.data.sync.ThreeWayMergeLogic
@@ -12,18 +27,24 @@ import com.creamini.core.data.sync.WebDavClient
 import com.creamini.core.data.sync.WebDavConfig
 import com.creamini.core.model.AppLanguage
 import com.creamini.core.model.AppPreferences
+import com.creamini.core.model.CardColorKey
 import com.creamini.core.model.CustomFontInfo
 import com.creamini.core.model.DayThemePreference
 import com.creamini.core.model.FontPreset
 import com.creamini.core.model.HighlightColorKey
 import com.creamini.core.model.LaunchTab
+import com.creamini.core.model.LinkItemType
 import com.creamini.core.model.LockTimeoutOption
 import com.creamini.core.model.MarkdownRenderSettings
 import com.creamini.core.model.NoteLayoutMode
 import com.creamini.core.model.NoteSortOrder
 import com.creamini.core.model.NoteType
+import com.creamini.core.model.RecurrenceFrequency
+import com.creamini.core.model.RecurrenceRule
+import com.creamini.core.model.ReminderTargetType
 import com.creamini.core.model.RichBlock
 import com.creamini.core.model.RichDocument
+import com.creamini.core.model.SearchFilter
 import com.creamini.core.model.SyncMode
 import com.creamini.core.model.TextSpanStyle
 import com.creamini.core.model.ThemeMode
@@ -43,8 +64,14 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 import java.nio.charset.Charset
 import java.security.GeneralSecurityException
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 
 /**
  * Unit tests for the pure-JVM logic in :core:data: FTS Chinese tokenizer, rich-document converters,
@@ -116,13 +143,18 @@ class CoreDataLogicTest {
     }
 
     @Test
-    fun buildFtsQuery_mixedEnglishAndChinese_producesPrefixTokens() {
+    fun buildFtsQuery_mixedEnglishAndChinese_producesValidFts4PrefixTokens() {
         assertEquals(
-            "\"hello\"* AND \"世界\" AND \"2025\"*",
+            "hello* AND \"世界\" AND 2025*",
             ChineseTokenizer.buildFtsQuery("Hello 世界 2025")
         )
-        assertEquals("\"a\"* AND \"春\"", ChineseTokenizer.buildFtsQuery("a 春"))
-        assertEquals("\"todo\"* AND \"清单\"", ChineseTokenizer.buildFtsQuery("TODO 清单"))
+        assertEquals("a* AND \"春\"", ChineseTokenizer.buildFtsQuery("a 春"))
+        assertEquals("todo* AND \"清单\"", ChineseTokenizer.buildFtsQuery("TODO 清单"))
+        // FTS4 never allows `"token"*` quoted prefix wildcards or standalone underscores
+        assertFalse(ChineseTokenizer.buildFtsQuery("Kotlin").contains("\"*"))
+        assertEquals("", ChineseTokenizer.buildFtsQuery("___ --- !@#"))
+        assertEquals("foo* AND bar*", ChineseTokenizer.buildFtsQuery("foo_bar"))
+        assertEquals("\"and\" AND \"or\" AND \"not\" AND \"near\"", ChineseTokenizer.buildFtsQuery("AND OR NOT NEAR"))
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1312,5 +1344,367 @@ class CoreDataLogicTest {
         )
         assertFalse(defaultConfirmed.batteryManuallyConfirmed)
         assertFalse(defaultConfirmed.isBatteryEffectivelyAllowed)
+
+        // On non-Honor/Huawei devices, manual confirmation must NOT override real Doze state.
+        val pixelManualOnly = reminderStatus("Google", ignoringBatteryOptimizations = false, batteryManuallyConfirmed = true)
+        assertFalse(pixelManualOnly.isHonorOrHuaweiRom)
+        assertFalse(pixelManualOnly.isBatteryEffectivelyAllowed)
+        val pixelDozeGranted = reminderStatus("Google", ignoringBatteryOptimizations = true, batteryManuallyConfirmed = false)
+        assertTrue(pixelDozeGranted.isBatteryEffectivelyAllowed)
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // v0.1.3: SearchMatchEngine & EventReminderCalculator pure logic
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    fun searchMatchEngine_matchesTitlesChineseSpaceCollapsedMidWordAndSymbols() {
+        // Exact title match outranks prefix, contains, and body hits
+        val exact = SearchMatchEngine.evaluate("测试笔记", title = "测试笔记", body = "其他正文")
+        val prefix = SearchMatchEngine.evaluate("测试笔记", title = "测试笔记 2025", body = "其他正文")
+        val contains = SearchMatchEngine.evaluate("测试笔记", title = "我的测试笔记", body = "其他正文")
+        val bodyOnly = SearchMatchEngine.evaluate("测试笔记", title = "无关标题", body = "正文包含测试笔记内容")
+        assertNotNull(exact)
+        assertNotNull(prefix)
+        assertNotNull(contains)
+        assertNotNull(bodyOnly)
+        assertTrue(exact!!.score > prefix!!.score)
+        assertTrue(prefix.score > contains!!.score)
+        assertTrue(contains.score > bodyOnly!!.score)
+
+        // Space/punctuation separated CJK phrase tolerance ("测试笔记" matches "测试 笔记" & "测试-笔记")
+        val spacedTitle = SearchMatchEngine.evaluate("测试笔记", title = "测试 笔记", body = "")
+        val dashedTitle = SearchMatchEngine.evaluate("测试笔记", title = "我的 测试-笔记", body = "")
+        assertNotNull(spacedTitle)
+        assertNotNull(dashedTitle)
+        assertEquals(1000, spacedTitle!!.score)
+
+        // Mid-word ASCII substring ("lin" matches "Kotlin")
+        assertNotNull(SearchMatchEngine.evaluate("lin", title = "Kotlin Coroutines", body = ""))
+
+        // Meaningful symbols ("C++", "v0.1.3") match accurately without false positives
+        assertNotNull(SearchMatchEngine.evaluate("C++", title = "Learn C++", body = ""))
+        assertNull(SearchMatchEngine.evaluate("C++", title = "Cat Notes", body = "Cafe"))
+        assertNotNull(SearchMatchEngine.evaluate("v0.1.3", title = "Creamini v0.1.3 发布", body = ""))
+
+        // Tag & subtask context in snippets
+        val tagHit = SearchMatchEngine.evaluate("#工作", title = "周报", body = "本周完成需求评审", tags = listOf("工作"))
+        assertNotNull(tagHit)
+        assertTrue(tagHit!!.snippet.contains("#工作"))
+    }
+
+    @Test
+    fun eventReminderCalculator_anchorsAllDayAt9amAndAdvancesRecurringEvents() {
+        val zone = ZoneId.of("Asia/Shanghai")
+        val today = LocalDate.of(2026, 6, 15)
+        val startOfDay = today.atStartOfDay(zone).toInstant().toEpochMilli()
+        val endOfDay = today.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli() - 1
+        val expected9am = today.atTime(9, 0).atZone(zone).toInstant().toEpochMilli()
+
+        // All-day event at 08:00 local time with 0-min offset -> triggers at 09:00 local time (NOT 00:00!)
+        val allDayEvent = CalendarEventEntity(
+            id = "ev-allday",
+            title = "全天会议",
+            isAllDay = true,
+            startAtMillis = startOfDay,
+            endAtMillis = endOfDay,
+            timezoneId = zone.id,
+            reminderOffsetMinutes = 0,
+            createdAt = startOfDay,
+            updatedAt = startOfDay
+        )
+        val nowAt8am = today.atTime(8, 0).atZone(zone).toInstant().toEpochMilli()
+        val allDayTrigger = EventReminderCalculator.computeNextTriggerMillis(
+            event = allDayEvent,
+            recurrence = null,
+            nowMillis = nowAt8am
+        )
+        assertEquals(expected9am, allDayTrigger)
+
+        // All-day event with 15-min offset -> triggers at 08:45 local time
+        val allDay15 = allDayEvent.copy(reminderOffsetMinutes = 15)
+        assertEquals(
+            expected9am - 15 * 60_000L,
+            EventReminderCalculator.computeNextTriggerMillis(allDay15, null, nowAt8am)
+        )
+
+        // Daily recurring event whose initial start was 3 days ago advances to tomorrow when today's already passed
+        val threeDaysAgo9am = today.minusDays(3).atTime(9, 0).atZone(zone).toInstant().toEpochMilli()
+        val recurringEvent = CalendarEventEntity(
+            id = "ev-daily",
+            title = "每日站会",
+            isAllDay = false,
+            startAtMillis = threeDaysAgo9am,
+            endAtMillis = threeDaysAgo9am + 3_600_000L,
+            timezoneId = zone.id,
+            reminderOffsetMinutes = 15, // 08:45 each day
+            createdAt = threeDaysAgo9am,
+            updatedAt = threeDaysAgo9am
+        )
+        val dailyRule = RecurrenceRule(frequency = RecurrenceFrequency.DAILY)
+        val nowAt10am = today.atTime(10, 0).atZone(zone).toInstant().toEpochMilli()
+        val nextTrigger = EventReminderCalculator.computeNextTriggerMillis(
+            event = recurringEvent,
+            recurrence = dailyRule,
+            nowMillis = nowAt10am
+        )
+        val expectedTomorrow845 = today.plusDays(1).atTime(8, 45).atZone(zone).toInstant().toEpochMilli()
+        assertEquals(expectedTomorrow845, nextTrigger)
+
+        // After firing tomorrow 08:45, follow-up calculation advances to day+2 08:45
+        val followUp = EventReminderCalculator.computeNextTriggerMillis(
+            event = recurringEvent,
+            recurrence = dailyRule,
+            nowMillis = expectedTomorrow845,
+            afterTriggerMillis = expectedTomorrow845
+        )
+        val expectedDayAfter845 = today.plusDays(2).atTime(8, 45).atZone(zone).toInstant().toEpochMilli()
+        assertEquals(expectedDayAfter845, followUp)
+    }
+}
+
+/**
+ * Robolectric + real in-memory Room SQLite tests verifying FTS4 syntax execution, end-to-end
+ * [SearchRepository] behavior (memo titles, Chinese/ASCII/mid-word/symbols, privacy isolation,
+ * index rebuild), atomic [ReminderDao.markFiredIfPending], and [ReminderScheduler] channels.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class CoreDataRoomSearchAndReminderTest {
+
+    private lateinit var context: Context
+    private lateinit var db: CreaminiDatabase
+    private lateinit var searchRepository: SearchRepository
+    private lateinit var reminderScheduler: ReminderScheduler
+
+    @Before
+    fun setUp() {
+        context = ApplicationProvider.getApplicationContext()
+        db = Room.inMemoryDatabaseBuilder(context, CreaminiDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        searchRepository = SearchRepository(db)
+        reminderScheduler = ReminderScheduler(context)
+    }
+
+    @After
+    fun tearDown() {
+        db.close()
+    }
+
+    @Test
+    fun sqliteFts4_executesAllSanitizedQueriesWithoutSyntaxException() = runBlocking {
+        val now = System.currentTimeMillis()
+        db.noteDao().upsert(
+            NoteEntity(
+                id = "n1",
+                type = NoteType.MEMO_RICH.name,
+                title = "Kotlin 测试笔记 2026",
+                contentRaw = RichDocConverter.encode(RichDocument(blocks = listOf(RichBlock.Paragraph(text = "Android foo_bar and or not near")))),
+                plainText = "Android foo_bar and or not near",
+                createdAt = now,
+                updatedAt = now
+            )
+        )
+        searchRepository.rebuildSearchIndex()
+
+        val testQueries = listOf(
+            "Kotlin",
+            "测试",
+            "测试笔记",
+            "Kotlin 测试 2026",
+            "foo_bar",
+            "AND OR NOT NEAR",
+            "\"quoted\" * (test)",
+            "C++",
+            "v0.1.3"
+        )
+        for (q in testQueries) {
+            val fts = ChineseTokenizer.buildFtsQuery(q)
+            if (fts.isNotBlank()) {
+                // Must NEVER throw SQLiteException on SQLite FTS4
+                db.searchDao().searchFts(fts, includePrivateOnly = false)
+            }
+        }
+        val hits = db.searchDao().searchFts(ChineseTokenizer.buildFtsQuery("Kotlin 测试"), includePrivateOnly = false)
+        assertEquals(1, hits.size)
+        assertEquals("n1", hits.first().itemId)
+    }
+
+    @Test
+    fun searchRepository_findsMemoTitlesChineseAsciiMidWordTagsSubtasksEventsAndRespectsPrivacy() = runBlocking {
+        val now = 1_750_000_000_000L
+        // 1. Rich memo with title-only (blank body) inserted directly via DAO (simulating backup restore / stale index!)
+        db.noteDao().upsert(
+            NoteEntity(
+                id = "memo-title-only",
+                type = NoteType.MEMO_RICH.name,
+                title = "奶油 笔记架构",
+                contentRaw = RichDocConverter.encode(RichDocument()),
+                plainText = "",
+                colorKey = CardColorKey.AMBER.name,
+                createdAt = now,
+                updatedAt = now + 100
+            )
+        )
+        // 2. Markdown memo with ASCII & symbols
+        db.noteDao().upsert(
+            NoteEntity(
+                id = "memo-md",
+                type = NoteType.MEMO_MD.name,
+                title = "Kotlin v0.1.3 & C++ Guide",
+                contentRaw = "# Guide\nUse coroutines cleanly.",
+                plainText = "", // Blank plainText tests fallback extraction from contentRaw!
+                createdAt = now,
+                updatedAt = now + 50
+            )
+        )
+        // 3. Private vault note (must NEVER leak into normal search!)
+        db.noteDao().upsert(
+            NoteEntity(
+                id = "memo-private",
+                type = NoteType.MEMO_RICH.name,
+                title = "奶油私密密码",
+                contentRaw = RichDocConverter.encode(RichDocument(blocks = listOf(RichBlock.Paragraph(text = "secret")))),
+                plainText = "secret",
+                isPrivate = true,
+                createdAt = now,
+                updatedAt = now + 200
+            )
+        )
+        // 4. Soft-deleted note (must NEVER appear!)
+        db.noteDao().upsert(
+            NoteEntity(
+                id = "memo-deleted",
+                type = NoteType.MEMO_RICH.name,
+                title = "奶油回收站笔记",
+                contentRaw = "",
+                plainText = "",
+                createdAt = now,
+                updatedAt = now + 300,
+                deletedAt = now + 300
+            )
+        )
+        // 5. AI chat with custom model tag + #tag
+        db.noteDao().upsert(
+            NoteEntity(
+                id = "ai-1",
+                type = NoteType.AI_CHAT.name,
+                title = "System Design",
+                contentRaw = "Discuss caching layers",
+                plainText = "Discuss caching layers",
+                aiModelTag = "MyCustomLLM",
+                createdAt = now,
+                updatedAt = now + 150
+            )
+        )
+        db.tagDao().upsert(TagEntity("tag-1", "架构设计", now, now))
+        db.tagDao().attachTagToNote(NoteTagCrossRef("ai-1", "tag-1"))
+
+        // 6. Todo with subtask
+        db.todoDao().upsertTodo(
+            TodoEntity(
+                id = "todo-1",
+                title = "周末采购",
+                notes = "去超市",
+                createdAt = now,
+                updatedAt = now + 10
+            )
+        )
+        db.todoDao().upsertSubtask(SubtaskEntity("sub-1", "todo-1", "买燕麦牛奶", false, 0))
+
+        // 7. Calendar event with location
+        db.calendarEventDao().upsert(
+            CalendarEventEntity(
+                id = "ev-1",
+                title = "季度复盘",
+                location = "望京会议室B",
+                description = "讨论下季度路线图",
+                startAtMillis = now + 3_600_000L,
+                endAtMillis = now + 7_200_000L,
+                createdAt = now,
+                updatedAt = now + 20
+            )
+        )
+
+        // Even WITHOUT calling rebuildSearchIndex(), live search finds title-only memos & collapsed Chinese phrases!
+        val collapsedHits = searchRepository.search(SearchFilter(query = "奶油笔记"))
+        assertEquals(listOf("memo-title-only"), collapsedHits.map { it.itemId })
+
+        // Privacy isolation: "奶油" returns ONLY public memo, NEVER private or deleted
+        val publicCreamHits = searchRepository.search(SearchFilter(query = "奶油"), searchPrivateOnly = false)
+        assertEquals(listOf("memo-title-only"), publicCreamHits.map { it.itemId })
+
+        // Private vault search returns ONLY private note (no todos/events/public notes)
+        val privateHits = searchRepository.search(SearchFilter(query = "奶油"), searchPrivateOnly = true)
+        assertEquals(listOf("memo-private"), privateHits.map { it.itemId })
+
+        // Mid-word ASCII, symbols, and fallback contentRaw extraction
+        assertEquals(listOf("memo-md"), searchRepository.search(SearchFilter(query = "lin")).map { it.itemId })
+        assertEquals(listOf("memo-md"), searchRepository.search(SearchFilter(query = "C++")).map { it.itemId })
+        assertEquals(listOf("memo-md"), searchRepository.search(SearchFilter(query = "v0.1.3")).map { it.itemId })
+        assertEquals(listOf("memo-md"), searchRepository.search(SearchFilter(query = "coroutines")).map { it.itemId })
+
+        // Tag search & case-insensitive custom AI model filter
+        assertEquals(listOf("ai-1"), searchRepository.search(SearchFilter(query = "#架构设计")).map { it.itemId })
+        assertEquals(
+            listOf("ai-1"),
+            searchRepository.search(SearchFilter(query = "caching", aiModelTag = "mycustomllm")).map { it.itemId }
+        )
+
+        // Subtask search
+        val todoHits = searchRepository.search(SearchFilter(query = "燕麦牛奶"))
+        assertEquals(listOf("todo-1"), todoHits.map { it.itemId })
+        assertEquals(LinkItemType.TODO, todoHits.first().itemType)
+
+        // Calendar event location search
+        val eventHits = searchRepository.search(SearchFilter(query = "望京会议室"))
+        assertEquals(listOf("ev-1"), eventHits.map { it.itemId })
+        assertEquals(LinkItemType.EVENT, eventHits.first().itemType)
+    }
+
+    @Test
+    fun reminderDao_markFiredIfPending_isAtomicAndIdempotent() = runBlocking {
+        val now = System.currentTimeMillis()
+        val rem = ReminderEntity(
+            id = "rem_test_1",
+            targetType = ReminderTargetType.TODO.name,
+            targetId = "todo-1",
+            title = "喝水提醒",
+            body = "记得喝水",
+            triggerAtMillis = now + 60_000L,
+            isFired = false,
+            isDismissed = false,
+            createdAt = now,
+            updatedAt = now
+        )
+        db.reminderDao().upsert(rem)
+
+        // First claim wins (AlarmManager OR FallbackWorker)
+        assertEquals(1, db.reminderDao().markFiredIfPending("rem_test_1", now + 100L))
+        // Second claim sees isFired=1 and returns 0 (zero duplicate notifications!)
+        assertEquals(0, db.reminderDao().markFiredIfPending("rem_test_1", now + 200L))
+
+        // After snoozing, isFired resets to 0 so the next trigger can be claimed once again
+        db.reminderDao().snooze("rem_test_1", now + 600_000L, now + 300L)
+        assertEquals(1, db.reminderDao().markFiredIfPending("rem_test_1", now + 600_000L))
+    }
+
+    @Test
+    fun reminderScheduler_createsHighImportanceV2ChannelsAndReportsHealth() {
+        reminderScheduler.ensureChannels()
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+        val eventCh = nm.getNotificationChannel(ReminderScheduler.CHANNEL_EVENT)
+        val todoCh = nm.getNotificationChannel(ReminderScheduler.CHANNEL_TODO)
+        val memoCh = nm.getNotificationChannel(ReminderScheduler.CHANNEL_MEMO)
+        assertNotNull(eventCh)
+        assertNotNull(todoCh)
+        assertNotNull(memoCh)
+        assertEquals(android.app.NotificationManager.IMPORTANCE_HIGH, eventCh.importance)
+        assertEquals(android.app.NotificationManager.IMPORTANCE_HIGH, todoCh.importance)
+        assertEquals(android.app.NotificationManager.IMPORTANCE_HIGH, memoCh.importance)
+
+        val health = reminderScheduler.checkHealth(batteryManuallyConfirmed = false)
+        assertNotNull(health)
     }
 }

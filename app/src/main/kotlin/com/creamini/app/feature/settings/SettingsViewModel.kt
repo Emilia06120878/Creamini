@@ -7,6 +7,8 @@ import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.os.LocaleListCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.creamini.core.data.db.CreaminiDatabase
+import com.creamini.core.data.db.ReminderEntity
 import com.creamini.core.data.media.MediaStorageManager
 import com.creamini.core.data.media.StorageStats
 import com.creamini.core.data.prefs.PreferencesRepository
@@ -24,6 +26,7 @@ import com.creamini.core.model.AppLanguage
 import com.creamini.core.model.AppPreferences
 import com.creamini.core.model.CustomFontInfo
 import com.creamini.core.model.FontPreset
+import com.creamini.core.model.ReminderTargetType
 import com.creamini.core.model.SyncMode
 import com.creamini.core.model.newUuid
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -53,7 +56,8 @@ class SettingsViewModel @Inject constructor(
     private val syncEngine: ThreeWaySyncEngine,
     private val backupManager: LocalBackupManager,
     private val noteRepo: NoteRepository,
-    val reminderScheduler: ReminderScheduler
+    val reminderScheduler: ReminderScheduler,
+    private val db: CreaminiDatabase
 ) : ViewModel() {
 
     val preferences: StateFlow<AppPreferences> = prefsRepo.preferencesFlow.stateIn(
@@ -82,6 +86,34 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch {
             prefsRepo.update { it.copy(batteryOptimizationManuallyConfirmed = confirmed) }
             refreshDiagnostics()
+        }
+    }
+
+    fun sendTestReminder() {
+        viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            val testEntity = ReminderEntity(
+                id = "rem_test_$now",
+                targetType = ReminderTargetType.MEMO.name,
+                targetId = "",
+                title = "Creamini 测试提醒 / Test Reminder",
+                body = "定时通知工作正常，准时送达 ✨",
+                triggerAtMillis = now + 5_000L,
+                createdAt = now,
+                updatedAt = now
+            )
+            runCatching {
+                db.reminderDao().upsert(testEntity)
+                reminderScheduler.schedule(testEntity)
+            }.onSuccess {
+                _feedback.value = _feedback.value.copy(
+                    message = "已安排测试提醒，5 秒后将收到测试通知 ✨ / Test notification arriving in 5 seconds ✨"
+                )
+            }.onFailure { err ->
+                _feedback.value = _feedback.value.copy(
+                    message = "测试提醒安排失败：${err.message} / Failed to schedule test reminder"
+                )
+            }
         }
     }
 

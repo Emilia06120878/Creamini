@@ -71,6 +71,14 @@ class MarkdownWebController {
     fun clearFind() {
         webView?.evaluateJavascript("window.CreaminiRenderer.clearFind();", null)
     }
+
+    fun clearSelection() {
+        webView?.evaluateJavascript("window.CreaminiRenderer.clearSelection();", null)
+    }
+
+    fun scrollToAnnotation(annId: String) {
+        webView?.evaluateJavascript("window.CreaminiRenderer.scrollToAnnotation(${JSONObject.quote(annId)});", null)
+    }
 }
 
 private fun buildRenderOptionsJson(settings: MarkdownRenderSettings, isEnglish: Boolean): String {
@@ -112,6 +120,7 @@ fun OfflineMarkdownReaderWebView(
     val json = remember { Json { ignoreUnknownKeys = true; encodeDefaults = true } }
     var pageLoaded by remember { mutableStateOf(false) }
     var hasRenderedOnce by remember { mutableStateOf(false) }
+    var lastSyncedAnnotations by remember { mutableStateOf<List<AiAnnotation>?>(null) }
     var currentScrollProgress by remember { mutableFloatStateOf(initialScrollProgress) }
 
     val latestTocReady by rememberUpdatedState(onTocReady)
@@ -122,6 +131,9 @@ fun OfflineMarkdownReaderWebView(
     val latestMermaid by rememberUpdatedState(onMermaidZoom)
     val latestCodeFontScaleChanged by rememberUpdatedState(onCodeFontScaleChanged)
     val latestIsEnglish by rememberUpdatedState(isEnglish)
+    val latestAnnotations by rememberUpdatedState(annotations)
+    val latestThemeCssVars by rememberUpdatedState(themeCssVars)
+    val latestMarkdownSettings by rememberUpdatedState(markdownSettings)
 
     val assetLoader = remember(context) {
         WebViewAssetLoader.Builder()
@@ -246,12 +258,13 @@ fun OfflineMarkdownReaderWebView(
         )
     }
 
-    LaunchedEffect(pageLoaded, markdown, annotations, renderRelevantSettings, isEnglish) {
+    LaunchedEffect(pageLoaded, markdown, renderRelevantSettings, isEnglish) {
         if (!pageLoaded) return@LaunchedEffect
-        val optionsJson = buildRenderOptionsJson(markdownSettings, isEnglish)
-        val varsJson = JSONObject(themeCssVars).toString()
+        val optionsJson = buildRenderOptionsJson(latestMarkdownSettings, isEnglish)
+        val varsJson = JSONObject(latestThemeCssVars).toString()
         val mdQuoted = JSONObject.quote(markdown)
-        val annJsonQuoted = JSONObject.quote(json.encodeToString(annotations))
+        val currentAnns = latestAnnotations
+        val annJsonQuoted = JSONObject.quote(json.encodeToString(currentAnns))
         val targetProgress = if (hasRenderedOnce) currentScrollProgress else initialScrollProgress
         webView.evaluateJavascript(
             "window.CreaminiRenderer.applyOptions($optionsJson);" +
@@ -259,7 +272,19 @@ fun OfflineMarkdownReaderWebView(
                 "window.CreaminiRenderer.render($mdQuoted, $annJsonQuoted, $targetProgress);",
             null
         )
+        lastSyncedAnnotations = currentAnns
         hasRenderedOnce = true
+    }
+
+    LaunchedEffect(pageLoaded, hasRenderedOnce, annotations) {
+        if (!pageLoaded || !hasRenderedOnce) return@LaunchedEffect
+        if (annotations == lastSyncedAnnotations) return@LaunchedEffect
+        val annJsonQuoted = JSONObject.quote(json.encodeToString(annotations))
+        webView.evaluateJavascript(
+            "window.CreaminiRenderer.setAnnotations($annJsonQuoted);",
+            null
+        )
+        lastSyncedAnnotations = annotations
     }
 
     AndroidView(

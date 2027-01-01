@@ -570,7 +570,7 @@
   }
 
   /**
-   * Detects and converts blockquote-style thinking blocks (Kimi, DeepSeek, Doubao, Yuanbao, Cherry Studio, etc.).
+   * Detects and converts Markdown blockquote (`>`) thinking blocks.
    * - When `renderOptions.treatBlockquoteAsThinking` is true (default), any contiguous leading `>` blockquote
    *   run with non-empty content is converted into a collapsible `.thinking-card` (preserving explicit header
    *   labels/durations when present, or using the default localized thinking header + char count otherwise).
@@ -843,7 +843,7 @@
       return pushDetailsCard(cardHtml, detailsPlaceholders);
     });
 
-    // 4. Blockquote-style thinking blocks (DeepSeek, Doubao, Yuanbao, Kimi, Cherry Studio, etc.)
+    // 4. Markdown blockquote (`>`) thinking blocks
     text = processBlockquoteThinking(text, placeholders);
 
     // 5. Heading-style & standalone bold/bracket-label thinking sections
@@ -1281,7 +1281,11 @@
   }
 
   async function renderMermaidDiagrams() {
-    if (!renderOptions.enableMermaid || !window.mermaid) return;
+    const cards = root.querySelectorAll('.mermaid-card');
+    if (!renderOptions.enableMermaid || !window.mermaid || cards.length === 0) {
+      window.__creaminiRenderReady = true;
+      return;
+    }
     try {
       window.mermaid.initialize({
         startOnLoad: false,
@@ -1289,77 +1293,367 @@
         theme: currentThemeDark ? 'dark' : 'neutral'
       });
     } catch (e) {
+      window.__creaminiRenderReady = true;
       return;
     }
 
-    const cards = root.querySelectorAll('.mermaid-card');
-    for (const card of cards) {
-      const id = card.getAttribute('data-mermaid-id');
-      const src = decodeURIComponent(card.getAttribute('data-mermaid-src') || '');
-      try {
-        const res = await window.mermaid.render(id + '-svg', src);
-        card.innerHTML = res.svg;
-        card.addEventListener('click', function (ev) {
-          ev.stopPropagation();
-          if (window.AndroidBridge && window.AndroidBridge.openMermaidZoom) {
-            window.AndroidBridge.openMermaidZoom(res.svg);
-          }
-        });
-      } catch (err) {
-        card.className = 'code-card';
-        card.innerHTML =
-          `<div class="code-header">` +
-            `<span class="code-lang">MERMAID (FALLBACK)</span>` +
-            `<div class="code-actions"><button class="code-zoom-btn" type="button" style="display:none">100%</button></div>` +
-          `</div>` +
-          `<div class="code-scroll-wrap"><pre><code>${escapeHtml(src)}</code></pre></div>`;
-        bindCodeZoomForCard(card);
-        updateCodeZoomButtons(currentCodeFontScale);
+    try {
+      for (const card of cards) {
+        const id = card.getAttribute('data-mermaid-id');
+        const src = decodeURIComponent(card.getAttribute('data-mermaid-src') || '');
+        try {
+          const res = await window.mermaid.render(id + '-svg', src);
+          card.innerHTML = res.svg;
+          card.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            if (window.AndroidBridge && window.AndroidBridge.openMermaidZoom) {
+              window.AndroidBridge.openMermaidZoom(res.svg);
+            }
+          });
+        } catch (err) {
+          card.className = 'code-card';
+          card.innerHTML =
+            `<div class="code-header">` +
+              `<span class="code-lang">MERMAID (FALLBACK)</span>` +
+              `<div class="code-actions"><button class="code-zoom-btn" type="button" style="display:none">100%</button></div>` +
+            `</div>` +
+            `<div class="code-scroll-wrap"><pre><code>${escapeHtml(src)}</code></pre></div>`;
+          bindCodeZoomForCard(card);
+          updateCodeZoomButtons(currentCodeFontScale);
+        }
       }
+    } finally {
+      window.__creaminiRenderReady = true;
     }
   }
 
-  function applyAnnotations(annotations) {
-    if (!Array.isArray(annotations) || annotations.length === 0) return;
-    for (const ann of annotations) {
-      if (!ann.quoteText) continue;
-      highlightFirstMatch(root, ann.quoteText, ann.highlightColorKey || 'yellow', ann.id, !!ann.comment);
-    }
+  // ---------------------------------------------------------------------------
+  // Cross-Node Text Indexer, Selection Reporter & Annotation Highlighter
+  // ---------------------------------------------------------------------------
+
+  const SKIP_HIGHLIGHT_SELECTOR =
+    'script, style, svg, .mermaid-card, .code-header, .thinking-header, .fold-toggle, .role-pill, .katex-mathml, .code-ln, .code-zoom-toast';
+
+  const BLOCK_BOUNDARY_SELECTOR =
+    'p, li, div, h1, h2, h3, h4, h5, h6, blockquote, tr, td, th, pre, section, article, dt, dd';
+
+  const ALLOWED_HL_COLORS = {
+    yellow: true,
+    pink: true,
+    red: true,
+    green: true,
+    blue: true,
+    purple: true
+  };
+
+  function sanitizeHighlightColorKey(rawKey) {
+    const k = String(rawKey || 'yellow').trim().toLowerCase();
+    return ALLOWED_HL_COLORS[k] ? k : 'yellow';
   }
 
-  function highlightFirstMatch(container, needle, colorKey, annId, hasComment) {
+  function normalizeWhitespace(str) {
+    return String(str || '').trim().replace(/\s+/g, ' ');
+  }
+
+  function collectHighlightableTextNodes(container) {
+    const nodes = [];
     const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
       acceptNode: function (node) {
-        if (!node.nodeValue || !node.nodeValue.includes(needle)) return NodeFilter.FILTER_SKIP;
-        if (node.parentElement && node.parentElement.closest('pre, code, script, style, .katex, .mermaid-card, .thinking-header')) {
+        const parent = node.parentElement;
+        if (parent && parent.closest(SKIP_HIGHLIGHT_SELECTOR)) {
           return NodeFilter.FILTER_REJECT;
+        }
+        if (!node.nodeValue || node.nodeValue.length === 0) {
+          return NodeFilter.FILTER_SKIP;
         }
         return NodeFilter.FILTER_ACCEPT;
       }
     });
-    const textNode = walker.nextNode();
-    if (!textNode) return;
+    let n;
+    while ((n = walker.nextNode())) {
+      nodes.push(n);
+    }
+    return nodes;
+  }
 
-    const idx = textNode.nodeValue.indexOf(needle);
-    if (idx < 0) return;
+  function closestBlockAncestor(node) {
+    const el = node && node.parentElement;
+    if (!el || !el.closest) return null;
+    return el.closest(BLOCK_BOUNDARY_SELECTOR);
+  }
 
-    const range = document.createRange();
-    range.setStart(textNode, idx);
-    range.setEnd(textNode, idx + needle.length);
+  function buildTextIndex(container) {
+    const textNodes = collectHighlightableTextNodes(container);
+    const segments = [];
+    const rawParts = [];
+    let rawOffset = 0;
+    let prevBlock = null;
+    let prevEndsWithWs = true;
 
-    const mark = document.createElement('mark');
-    mark.className = `ai-hl hl-${colorKey}${hasComment ? ' has-comment' : ''}`;
-    mark.dataset.annId = annId;
-    mark.addEventListener('click', function (ev) {
-      ev.stopPropagation();
-      if (window.AndroidBridge && window.AndroidBridge.onAnnotationClicked) {
-        window.AndroidBridge.onAnnotationClicked(annId);
+    for (let i = 0; i < textNodes.length; i++) {
+      const node = textNodes[i];
+      const val = node.nodeValue || '';
+      if (val.length === 0) continue;
+
+      const curBlock = closestBlockAncestor(node);
+      const startsWithWs = /^\s/.test(val);
+      if (
+        rawOffset > 0 &&
+        prevBlock &&
+        curBlock &&
+        prevBlock !== curBlock &&
+        !prevEndsWithWs &&
+        !startsWithWs
+      ) {
+        rawParts.push('\n');
+        rawOffset += 1;
+      }
+
+      const start = rawOffset;
+      const end = start + val.length;
+      segments.push({ node: node, start: start, end: end });
+      rawParts.push(val);
+      rawOffset = end;
+      prevBlock = curBlock;
+      prevEndsWithWs = /\s$/.test(val);
+    }
+
+    const rawText = rawParts.join('');
+    let normText = '';
+    const normToRawStart = [];
+    const normToRawEnd = [];
+    let pendingWsStart = -1;
+
+    for (let i = 0; i < rawText.length; i++) {
+      const ch = rawText[i];
+      if (/\s/.test(ch)) {
+        if (normText.length > 0 && pendingWsStart === -1) {
+          pendingWsStart = i;
+        }
+      } else {
+        if (pendingWsStart !== -1) {
+          normText += ' ';
+          normToRawStart.push(pendingWsStart);
+          normToRawEnd.push(i);
+          pendingWsStart = -1;
+        }
+        normText += ch;
+        normToRawStart.push(i);
+        normToRawEnd.push(i + 1);
+      }
+    }
+
+    return {
+      rawText: rawText,
+      segments: segments,
+      normText: normText,
+      normToRawStart: normToRawStart,
+      normToRawEnd: normToRawEnd
+    };
+  }
+
+  function commonSuffixScore(actual, expected) {
+    const a = normalizeWhitespace(actual);
+    const b = normalizeWhitespace(expected);
+    if (!a || !b) return 0;
+    let i = a.length - 1;
+    let j = b.length - 1;
+    let matched = 0;
+    while (i >= 0 && j >= 0 && a[i] === b[j]) {
+      matched++;
+      i--;
+      j--;
+    }
+    return matched;
+  }
+
+  function commonPrefixScore(actual, expected) {
+    const a = normalizeWhitespace(actual);
+    const b = normalizeWhitespace(expected);
+    if (!a || !b) return 0;
+    const len = Math.min(a.length, b.length);
+    let matched = 0;
+    while (matched < len && a[matched] === b[matched]) {
+      matched++;
+    }
+    return matched;
+  }
+
+  function scoreAnnotationCandidate(rawText, rawStart, rawEnd, ann) {
+    let score = 0;
+    const expectedPrefix = ann.prefixContext || '';
+    const expectedSuffix = ann.suffixContext || '';
+
+    if (expectedPrefix) {
+      const lookback = Math.max(48, expectedPrefix.length * 2);
+      const actualPrefix = rawText.slice(Math.max(0, rawStart - lookback), rawStart);
+      score += commonSuffixScore(actualPrefix, expectedPrefix) * 10;
+    }
+
+    if (expectedSuffix) {
+      const lookahead = Math.max(48, expectedSuffix.length * 2);
+      const actualSuffix = rawText.slice(rawEnd, Math.min(rawText.length, rawEnd + lookahead));
+      score += commonPrefixScore(actualSuffix, expectedSuffix) * 10;
+    }
+
+    if (typeof ann.startOffset === 'number' && ann.startOffset >= 0) {
+      const dist = Math.abs(rawStart - ann.startOffset);
+      score += Math.max(0, 50 - dist * 0.25);
+      if (dist === 0) score += 25;
+    }
+
+    return score;
+  }
+
+  function findBestAnnotationRange(index, ann) {
+    const rawQuote = String(ann && ann.quoteText ? ann.quoteText : '');
+    if (!rawQuote.trim()) return null;
+
+    const candidates = [];
+
+    // 1. Exact substring search across flattened rawText
+    let searchPos = 0;
+    while (searchPos <= index.rawText.length - rawQuote.length) {
+      const idx = index.rawText.indexOf(rawQuote, searchPos);
+      if (idx === -1) break;
+      candidates.push({ rawStart: idx, rawEnd: idx + rawQuote.length });
+      searchPos = idx + 1;
+    }
+
+    // 2. Fallback: whitespace-normalized search mapped back via normToRawStart / normToRawEnd
+    if (candidates.length === 0) {
+      const normQuote = normalizeWhitespace(rawQuote);
+      if (normQuote && normQuote.length <= index.normText.length) {
+        let nPos = 0;
+        while (nPos <= index.normText.length - normQuote.length) {
+          const nIdx = index.normText.indexOf(normQuote, nPos);
+          if (nIdx === -1) break;
+          const rawStart = index.normToRawStart[nIdx];
+          const rawEnd = index.normToRawEnd[nIdx + normQuote.length - 1];
+          if (typeof rawStart === 'number' && typeof rawEnd === 'number' && rawEnd > rawStart) {
+            candidates.push({ rawStart: rawStart, rawEnd: rawEnd });
+          }
+          nPos = nIdx + 1;
+        }
+      }
+    }
+
+    if (candidates.length === 0) return null;
+    if (candidates.length === 1) return candidates[0];
+
+    let best = candidates[0];
+    let bestScore = scoreAnnotationCandidate(index.rawText, best.rawStart, best.rawEnd, ann);
+    for (let i = 1; i < candidates.length; i++) {
+      const cand = candidates[i];
+      const sc = scoreAnnotationCandidate(index.rawText, cand.rawStart, cand.rawEnd, ann);
+      if (sc > bestScore) {
+        best = cand;
+        bestScore = sc;
+      }
+    }
+    return best;
+  }
+
+  function wrapRangeAcrossTextNodes(segments, rawStart, rawEnd, colorKey, annId, hasComment) {
+    const safeColor = sanitizeHighlightColorKey(colorKey);
+    const intersecting = [];
+
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      if (seg.end <= rawStart) continue;
+      if (seg.start >= rawEnd) break;
+      const nodeLen = seg.node && seg.node.nodeValue ? seg.node.nodeValue.length : 0;
+      const sliceStart = Math.max(0, rawStart - seg.start);
+      const sliceEnd = Math.min(nodeLen, rawEnd - seg.start);
+      if (sliceEnd > sliceStart) {
+        intersecting.push({ node: seg.node, sliceStart: sliceStart, sliceEnd: sliceEnd });
+      }
+    }
+
+    if (intersecting.length === 0) return false;
+
+    const safeAnnId = String(annId || '');
+    // Mutate DOM in reverse document order so splitting never invalidates earlier segments
+    for (let i = intersecting.length - 1; i >= 0; i--) {
+      const item = intersecting[i];
+      const node = item.node;
+      if (!node || !node.parentNode) continue;
+
+      let targetNode = node;
+      if (item.sliceEnd < targetNode.nodeValue.length) {
+        targetNode.splitText(item.sliceEnd);
+      }
+      if (item.sliceStart > 0) {
+        targetNode = targetNode.splitText(item.sliceStart);
+      }
+
+      // Skip wrapping pure inter-block newline formatting nodes (preserve inline spaces!)
+      if (
+        intersecting.length > 1 &&
+        /^[\r\n\s]+$/.test(targetNode.nodeValue) &&
+        /[\r\n]/.test(targetNode.nodeValue)
+      ) {
+        continue;
+      }
+
+      const mark = document.createElement('mark');
+      mark.className = `ai-hl hl-${safeColor}${hasComment ? ' has-comment' : ''}`;
+      mark.dataset.annId = safeAnnId;
+      mark.addEventListener('click', function (ev) {
+        const sel = window.getSelection();
+        if (sel && sel.toString().trim().length > 0) return;
+        ev.stopPropagation();
+        if (window.AndroidBridge && window.AndroidBridge.onAnnotationClicked) {
+          window.AndroidBridge.onAnnotationClicked(safeAnnId);
+        }
+      });
+
+      targetNode.parentNode.insertBefore(mark, targetNode);
+      mark.appendChild(targetNode);
+    }
+
+    return true;
+  }
+
+  function clearAnnotationMarks() {
+    const parentsToNormalize = new Set();
+    let marks = root.querySelectorAll('mark.ai-hl');
+    while (marks.length > 0) {
+      for (const mark of marks) {
+        const parent = mark.parentNode;
+        if (!parent) continue;
+        while (mark.firstChild) {
+          parent.insertBefore(mark.firstChild, mark);
+        }
+        parent.removeChild(mark);
+        parentsToNormalize.add(parent);
+      }
+      marks = root.querySelectorAll('mark.ai-hl');
+    }
+    parentsToNormalize.forEach(function (parent) {
+      if (parent && parent.isConnected && parent.normalize) {
+        parent.normalize();
       }
     });
-    try {
-      range.surroundContents(mark);
-    } catch (e) {
-      // Ignore cross-element boundary edge cases cleanly
+  }
+
+  function applyAnnotations(annotations) {
+    if (!Array.isArray(annotations) || annotations.length === 0) return;
+    for (let i = 0; i < annotations.length; i++) {
+      const ann = annotations[i];
+      if (!ann || !ann.quoteText || !String(ann.quoteText).trim()) continue;
+      // Rebuild index per annotation so overlapping or adjacent annotations never see stale Text nodes
+      const index = buildTextIndex(root);
+      const best = findBestAnnotationRange(index, ann);
+      if (!best) continue;
+      wrapRangeAcrossTextNodes(
+        index.segments,
+        best.rawStart,
+        best.rawEnd,
+        ann.highlightColorKey || 'yellow',
+        ann.id,
+        !!(ann.comment && String(ann.comment).trim().length > 0)
+      );
     }
   }
 
@@ -1380,23 +1674,93 @@
 
   // Selection watcher for highlight / annotate / excerpt
   let selTimer = null;
+  let touchSelTimer = null;
+
+  function resolveSelectionOffsets(range, index) {
+    if (!range || !index || index.segments.length === 0) return null;
+    let firstSeg = null;
+    let lastSeg = null;
+
+    for (let i = 0; i < index.segments.length; i++) {
+      const seg = index.segments[i];
+      let hits = false;
+      try {
+        hits = range.intersectsNode(seg.node);
+      } catch (e) {
+        hits = false;
+      }
+      if (!hits) continue;
+
+      // Ignore edge-touched segments where selection ends at offset 0 or starts at node length
+      if (seg.node === range.endContainer && range.endOffset === 0) continue;
+      if (seg.node === range.startContainer && range.startOffset >= (seg.node.nodeValue || '').length) continue;
+
+      if (!firstSeg) firstSeg = seg;
+      lastSeg = seg;
+    }
+
+    if (!firstSeg || !lastSeg) return null;
+
+    let rawStart = firstSeg.node === range.startContainer
+      ? firstSeg.start + range.startOffset
+      : firstSeg.start;
+    let rawEnd = lastSeg.node === range.endContainer
+      ? lastSeg.start + range.endOffset
+      : lastSeg.end;
+
+    rawStart = Math.max(0, Math.min(index.rawText.length, rawStart));
+    rawEnd = Math.max(rawStart, Math.min(index.rawText.length, rawEnd));
+
+    while (rawStart < rawEnd && /\s/.test(index.rawText[rawStart])) rawStart++;
+    while (rawEnd > rawStart && /\s/.test(index.rawText[rawEnd - 1])) rawEnd--;
+
+    if (rawEnd <= rawStart) return null;
+    return { rawStart: rawStart, rawEnd: rawEnd };
+  }
+
+  function reportSelectionNow() {
+    if (!window.AndroidBridge || !window.AndroidBridge.onSelectionChanged) return;
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) {
+      window.AndroidBridge.onSelectionChanged('', '', '', 0);
+      return;
+    }
+    const text = sel.toString().trim();
+    if (!text) {
+      window.AndroidBridge.onSelectionChanged('', '', '', 0);
+      return;
+    }
+
+    const range = sel.getRangeAt(0);
+    const index = buildTextIndex(root);
+    let offsets = resolveSelectionOffsets(range, index);
+    if (!offsets) {
+      offsets = findBestAnnotationRange(index, { quoteText: text, prefixContext: '', suffixContext: '', startOffset: 0 });
+    }
+    if (!offsets) {
+      window.AndroidBridge.onSelectionChanged('', '', '', 0);
+      return;
+    }
+
+    const prefix = index.rawText.slice(Math.max(0, offsets.rawStart - 32), offsets.rawStart);
+    const suffix = index.rawText.slice(offsets.rawEnd, Math.min(index.rawText.length, offsets.rawEnd + 32));
+    window.AndroidBridge.onSelectionChanged(text, prefix, suffix, offsets.rawStart);
+  }
+
   document.addEventListener('selectionchange', function () {
     clearTimeout(selTimer);
-    selTimer = setTimeout(function () {
-      const sel = window.getSelection();
-      const text = sel ? sel.toString().trim() : '';
-      if (!window.AndroidBridge || !window.AndroidBridge.onSelectionChanged) return;
-      if (!text) {
-        window.AndroidBridge.onSelectionChanged('', '', '', 0);
-        return;
-      }
-      const fullText = root.innerText || '';
-      const offset = Math.max(0, fullText.indexOf(text));
-      const prefix = fullText.slice(Math.max(0, offset - 24), offset);
-      const suffix = fullText.slice(offset + text.length, offset + text.length + 24);
-      window.AndroidBridge.onSelectionChanged(text, prefix, suffix, offset);
-    }, 180);
+    selTimer = setTimeout(reportSelectionNow, 120);
   });
+
+  document.addEventListener('touchend', function () {
+    clearTimeout(touchSelTimer);
+    touchSelTimer = setTimeout(function () {
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) {
+        reportSelectionNow();
+      }
+    }, 200);
+  }, { passive: true });
 
   // Scroll progress reporter
   window.addEventListener('scroll', function () {
@@ -1512,6 +1876,7 @@
     },
 
     render: function (markdownText, annotationsJson, initialProgress) {
+      window.__creaminiRenderReady = false;
       mermaidCounter = 0;
       lastRenderedMarkdown = markdownText || '';
       try {
@@ -1543,8 +1908,75 @@
       }
     },
 
+    setAnnotations: function (annotationsJson) {
+      try {
+        cachedAnnotations = typeof annotationsJson === 'string'
+          ? (annotationsJson ? JSON.parse(annotationsJson) : [])
+          : (Array.isArray(annotationsJson) ? annotationsJson : []);
+      } catch (e) {
+        cachedAnnotations = [];
+      }
+      clearAnnotationMarks();
+      applyAnnotations(cachedAnnotations);
+    },
+
     refreshAnnotations: function (annotationsJson) {
-      this.render(lastRenderedMarkdown, annotationsJson, null);
+      this.setAnnotations(annotationsJson);
+    },
+
+    clearSelection: function () {
+      clearTimeout(selTimer);
+      clearTimeout(touchSelTimer);
+      try {
+        const sel = window.getSelection();
+        if (sel) sel.removeAllRanges();
+      } catch (e) {
+        // ignore
+      }
+    },
+
+    scrollToAnnotation: function (annId) {
+      if (!annId) return;
+      const targetId = String(annId);
+      const allMarks = Array.from(root.querySelectorAll('mark.ai-hl')).filter(function (m) {
+        return m.dataset.annId === targetId;
+      });
+      if (allMarks.length === 0) return;
+      const first = allMarks[0];
+
+      // Expand any collapsed ancestor .md-section
+      let sec = first.closest('.md-section');
+      while (sec) {
+        sec.classList.remove('collapsed');
+        sec = sec.parentElement ? sec.parentElement.closest('.md-section') : null;
+      }
+
+      // Expand any collapsed ancestor .thinking-card
+      let card = first.closest('.thinking-card');
+      while (card) {
+        if (card.classList.contains('collapsed')) {
+          card.classList.remove('collapsed');
+          const header = card.querySelector(':scope > .thinking-header');
+          if (header) {
+            header.setAttribute('aria-expanded', 'true');
+            const hint = header.querySelector('.thinking-hint');
+            if (hint) hint.textContent = uiText('收起', 'Hide');
+          }
+        }
+        card = card.parentElement ? card.parentElement.closest('.thinking-card') : null;
+      }
+
+      first.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      allMarks.forEach(function (m) {
+        m.classList.remove('ann-flash');
+        void m.offsetWidth;
+        m.classList.add('ann-flash');
+      });
+      setTimeout(function () {
+        allMarks.forEach(function (m) {
+          m.classList.remove('ann-flash');
+        });
+      }, 1400);
     },
 
     scrollToHeading: function (secId) {

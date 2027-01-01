@@ -3,6 +3,7 @@ package com.creamini.app.feature.search
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -13,11 +14,14 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -40,6 +44,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SuggestionChip
+import androidx.compose.material3.SuggestionChipDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -64,6 +69,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.creamini.core.data.repo.SearchMatchEngine
 import com.creamini.core.designsystem.components.AiModelBadge
 import com.creamini.core.designsystem.components.CardColorPickerRow
 import com.creamini.core.designsystem.components.CreaminiCard
@@ -78,8 +84,6 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
-
-private val AI_MODELS = listOf("Gemini", "ChatGPT", "Claude", "DeepSeek", "Kimi", "Grok")
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -113,24 +117,12 @@ fun SearchScreen(
         if (state.filter.aiModelTag != null) count++
         if (state.filter.colorKey != null) count++
         if (state.filter.folderId != null) count++
+        count += state.filter.tagIds.size
         if (state.filter.onlyWithImages) count++
         if (state.filter.onlyWithAudio) count++
         if (state.filter.onlyWithSketch) count++
         if (state.filter.onlyWithAttachment) count++
         count
-    }
-
-    fun clearAllFilters() {
-        viewModel.setAiModelFilter(null)
-        viewModel.setColorFilter(null)
-        viewModel.setFolderFilter(null)
-        if (state.filter.onlyWithImages) viewModel.toggleMediaFilter("image")
-        if (state.filter.onlyWithAudio) viewModel.toggleMediaFilter("audio")
-        if (state.filter.onlyWithSketch) viewModel.toggleMediaFilter("sketch")
-        if (state.filter.onlyWithAttachment) viewModel.toggleMediaFilter("file")
-        LinkItemType.entries.forEach { type ->
-            if (type !in state.filter.targetTypes) viewModel.toggleType(type)
-        }
     }
 
     fun openResult(item: SearchResultItem) {
@@ -150,8 +142,9 @@ fun SearchScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(MaterialTheme.colorScheme.background)
+                    .statusBarsPadding()
                     .padding(horizontal = 12.dp)
-                    .padding(top = 6.dp, bottom = 8.dp)
+                    .padding(top = 12.dp, bottom = 8.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -210,7 +203,7 @@ fun SearchScreen(
                     }
                 }
 
-                // Always-visible type strip + optional quick AI model strip
+                // Always-visible type strip + quick filter toggle
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -267,7 +260,7 @@ fun SearchScreen(
                         color = MaterialTheme.colorScheme.surface,
                         tonalElevation = 0.dp,
                         shadowElevation = 1.dp,
-                        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                     ) {
                         Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                             FilterGroupLabel(s.tr("类型", "Type"))
@@ -294,11 +287,12 @@ fun SearchScreen(
                                     onClick = { viewModel.setAiModelFilter(null) },
                                     label = { Text(s.all) }
                                 )
-                                AI_MODELS.forEach { model ->
+                                state.availableAiModels.forEach { model ->
+                                    val isSelected = state.filter.aiModelTag.equals(model, ignoreCase = true)
                                     FilterChip(
-                                        selected = state.filter.aiModelTag == model,
+                                        selected = isSelected,
                                         onClick = {
-                                            viewModel.setAiModelFilter(if (state.filter.aiModelTag == model) null else model)
+                                            viewModel.setAiModelFilter(if (isSelected) null else model)
                                         },
                                         label = { Text(model) }
                                     )
@@ -349,6 +343,22 @@ fun SearchScreen(
                                 }
                             }
 
+                            if (state.tags.isNotEmpty()) {
+                                FilterGroupLabel(s.tr("标签", "Tags"))
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    state.tags.forEach { tag ->
+                                        FilterChip(
+                                            selected = tag.id in state.filter.tagIds,
+                                            onClick = { viewModel.toggleTagFilter(tag.id) },
+                                            label = { Text("#${tag.name}") }
+                                        )
+                                    }
+                                }
+                            }
+
                             FilterGroupLabel(s.tr("媒体附件", "Media & Attachments"))
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -381,7 +391,7 @@ fun SearchScreen(
                                 horizontalArrangement = Arrangement.End
                             ) {
                                 TextButton(
-                                    onClick = { clearAllFilters() },
+                                    onClick = { viewModel.clearAllFilters() },
                                     enabled = activeFilterCount > 0
                                 ) { Text(s.tr("重置全部筛选", "Reset All Filters")) }
                             }
@@ -395,6 +405,8 @@ fun SearchScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .consumeWindowInsets(innerPadding)
+                .imePadding()
                 .background(MaterialTheme.colorScheme.background)
         ) {
             if (state.filter.query.isBlank()) {
@@ -433,7 +445,7 @@ fun SearchScreen(
                                         },
                                         label = { Text(term, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                         shape = RoundedCornerShape(12.dp),
-                                        colors = androidx.compose.material3.SuggestionChipDefaults.suggestionChipColors(
+                                        colors = SuggestionChipDefaults.suggestionChipColors(
                                             containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
                                         )
                                     )
@@ -472,12 +484,21 @@ fun SearchScreen(
                     }
                 }
             } else {
-                if (state.isSearching) {
-                    LinearProgressIndicator(
-                        modifier = Modifier.fillMaxWidth(),
-                        color = MaterialTheme.colorScheme.primary,
-                        trackColor = MaterialTheme.colorScheme.surfaceVariant
-                    )
+                // Fixed-height indicator slot prevents any vertical jump/flicker during typing
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.dp)
+                ) {
+                    if (state.isSearching) {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(2.dp),
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = Color.Transparent
+                        )
+                    }
                 }
 
                 Row(
@@ -486,7 +507,7 @@ fun SearchScreen(
                         .padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (state.isSearching) {
+                    if (state.isSearching && state.results.isEmpty()) {
                         Text(
                             text = s.tr("正在搜索…", "Searching…"),
                             style = MaterialTheme.typography.labelMedium,
@@ -503,7 +524,7 @@ fun SearchScreen(
                     Spacer(Modifier.weight(1f))
                     if (activeFilterCount > 0) {
                         TextButton(
-                            onClick = { clearAllFilters() },
+                            onClick = { viewModel.clearAllFilters() },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                         ) {
                             Text(
@@ -529,7 +550,7 @@ fun SearchScreen(
                             ),
                             icon = Icons.Default.Search,
                             actionLabel = if (activeFilterCount > 0) s.tr("清除筛选条件", "Clear Filters") else null,
-                            onActionClick = if (activeFilterCount > 0) ({ clearAllFilters() }) else null
+                            onActionClick = if (activeFilterCount > 0) ({ viewModel.clearAllFilters() }) else null
                         )
                     }
                 } else {
@@ -623,22 +644,20 @@ private fun SearchResultCard(
                 )
             }
 
-            if (item.title.isNotBlank() || item.snippet.isBlank()) {
-                Spacer(Modifier.size(8.dp))
-                Text(
-                    text = highlightedText(
-                        source = item.title.ifBlank { s.untitled },
-                        query = query,
-                        highlightBg = ext.activeHighlight.softBg,
-                        highlightInk = ext.activeHighlight.ink
-                    ),
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
+            Spacer(Modifier.size(8.dp))
+            Text(
+                text = highlightedText(
+                    source = item.title.ifBlank { s.untitled },
+                    query = query,
+                    highlightBg = ext.activeHighlight.softBg,
+                    highlightInk = ext.activeHighlight.ink
+                ),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
 
             if (item.snippet.isNotBlank()) {
                 Spacer(Modifier.size(4.dp))
@@ -665,23 +684,62 @@ private fun highlightedText(
     highlightBg: Color,
     highlightInk: Color
 ): AnnotatedString {
-    val terms = query.trim().split(Regex("\\s+")).filter { it.isNotBlank() }.distinctBy { it.lowercase() }
-    if (terms.isEmpty() || source.isBlank()) return AnnotatedString(source)
+    val trimmed = query.trim()
+    if (trimmed.isEmpty() || source.isBlank()) return AnnotatedString(source)
+
+    val rawTerms = buildList {
+        add(trimmed)
+        trimmed.split(Regex("\\s+")).forEach { part ->
+            if (part.isNotBlank()) add(part)
+        }
+    }.distinctBy { it.lowercase() }.sortedByDescending { it.length }
+
+    val intervals = mutableListOf<IntRange>()
+    for (term in rawTerms) {
+        if (term.isEmpty()) continue
+        var start = source.indexOf(term, ignoreCase = true)
+        while (start >= 0 && start + term.length <= source.length) {
+            intervals.add(start until (start + term.length))
+            start = source.indexOf(term, startIndex = start + term.length.coerceAtLeast(1), ignoreCase = true)
+        }
+    }
+
+    // Fallback: highlight separator-collapsed match (e.g. "测试笔记" highlights "测试 笔记")
+    if (intervals.isEmpty()) {
+        val collapsed = SearchMatchEngine.collapseSeparators(trimmed)
+        if (collapsed.length >= 2) {
+            SearchMatchEngine.findCollapsedRangeInSource(source, collapsed)?.let { range ->
+                intervals.add(range)
+            }
+        }
+    }
+
+    if (intervals.isEmpty()) return AnnotatedString(source)
+
+    // Merge overlapping intervals so Compose never applies duplicate stacked spans
+    val sorted = intervals.sortedBy { it.first }
+    val merged = mutableListOf<IntRange>()
+    for (range in sorted) {
+        val last = merged.lastOrNull()
+        if (last == null || range.first > last.last + 1) {
+            merged.add(range)
+        } else {
+            merged[merged.lastIndex] = last.first..maxOf(last.last, range.last)
+        }
+    }
+
+    val style = SpanStyle(
+        background = highlightBg,
+        color = highlightInk,
+        fontWeight = FontWeight.SemiBold
+    )
     return buildAnnotatedString {
         append(source)
-        terms.forEach { term ->
-            var start = source.indexOf(term, ignoreCase = true)
-            while (start >= 0 && start + term.length <= source.length) {
-                addStyle(
-                    style = SpanStyle(
-                        background = highlightBg,
-                        color = highlightInk,
-                        fontWeight = FontWeight.SemiBold
-                    ),
-                    start = start,
-                    end = start + term.length
-                )
-                start = source.indexOf(term, startIndex = start + term.length, ignoreCase = true)
+        for (range in merged) {
+            val sIdx = range.first.coerceIn(0, source.length)
+            val eIdx = (range.last + 1).coerceIn(sIdx, source.length)
+            if (sIdx < eIdx) {
+                addStyle(style = style, start = sIdx, end = eIdx)
             }
         }
     }

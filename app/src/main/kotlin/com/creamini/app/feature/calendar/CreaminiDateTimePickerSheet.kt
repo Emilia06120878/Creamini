@@ -616,8 +616,9 @@ fun CreaminiSchedulePickerSheet(
     var selectedDate by remember { mutableStateOf(initialDate) }
     var hasTime by remember { mutableStateOf(initialHasTime && initialDate != null) }
     var hour by remember { mutableIntStateOf(initialHour.coerceIn(0, 23)) }
-    var minute by remember { mutableIntStateOf(((initialMinute.coerceIn(0, 59) + 2) / 5 * 5) % 60) }
+    var minute by remember { mutableIntStateOf(initialMinute.coerceIn(0, 59)) }
     var reminderOffset by remember { mutableStateOf(if (initialDate != null) initialReminderOffsetMinutes else null) }
+    var userClearedReminder by remember { mutableStateOf(false) }
     var recurrencePreset by remember { mutableStateOf(CreaminiRecurrencePreset.fromRule(initialRecurrence)) }
 
     val summaryText = remember(selectedDate, hasTime, hour, minute, use24HourClock, s.isEn) {
@@ -798,8 +799,15 @@ fun CreaminiSchedulePickerSheet(
                                 checked = hasTime,
                                 onCheckedChange = { enabled ->
                                     hasTime = enabled
-                                    if (enabled && selectedDate == null) {
-                                        selectedDate = today
+                                    if (enabled) {
+                                        if (selectedDate == null) {
+                                            selectedDate = today
+                                        }
+                                        // Auto-enable "At time" reminder when user sets a specific time,
+                                        // unless they explicitly selected "None" in this session.
+                                        if (reminderOffset == null && !userClearedReminder) {
+                                            reminderOffset = 0
+                                        }
                                     }
                                 }
                             )
@@ -865,9 +873,61 @@ fun CreaminiSchedulePickerSheet(
                                 TimeUnitStepper(
                                     label = s.tr("分", "Min"),
                                     displayValue = String.format(Locale.US, "%02d", minute),
-                                    onDecrement = { minute = (minute + 55) % 60 },
-                                    onIncrement = { minute = (minute + 5) % 60 },
+                                    onDecrement = { minute = (minute + 59) % 60 },
+                                    onIncrement = { minute = (minute + 1) % 60 },
                                     modifier = Modifier.weight(1f)
+                                )
+                            }
+
+                            // Quick fine-tune minute adjustments (-5m / +5m / +15m / Now +1m)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                fun shiftMinutes(delta: Int) {
+                                    val total = ((hour * 60 + minute + delta) % 1440 + 1440) % 1440
+                                    hour = total / 60
+                                    minute = total % 60
+                                }
+                                FilterChip(
+                                    selected = false,
+                                    onClick = { shiftMinutes(-5) },
+                                    label = { Text("-5m", style = MaterialTheme.typography.labelSmall) },
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                                FilterChip(
+                                    selected = false,
+                                    onClick = { shiftMinutes(5) },
+                                    label = { Text("+5m", style = MaterialTheme.typography.labelSmall) },
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                                FilterChip(
+                                    selected = false,
+                                    onClick = { shiftMinutes(15) },
+                                    label = { Text("+15m", style = MaterialTheme.typography.labelSmall) },
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                                FilterChip(
+                                    selected = false,
+                                    onClick = {
+                                        val nowPlus = LocalTime.now().plusMinutes(1)
+                                        selectedDate = LocalDate.now()
+                                        hour = nowPlus.hour
+                                        minute = nowPlus.minute
+                                        if (reminderOffset == null && !userClearedReminder) {
+                                            reminderOffset = 0
+                                        }
+                                    },
+                                    label = {
+                                        Text(
+                                            s.tr("当前+1分", "Now +1m"),
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    },
+                                    shape = RoundedCornerShape(10.dp)
                                 )
                             }
                         }
@@ -914,6 +974,7 @@ fun CreaminiSchedulePickerSheet(
                                 selected = reminderOffset == offsetMin,
                                 onClick = {
                                     reminderOffset = offsetMin
+                                    userClearedReminder = (offsetMin == null)
                                     if (offsetMin != null && selectedDate == null) {
                                         selectedDate = today
                                     }

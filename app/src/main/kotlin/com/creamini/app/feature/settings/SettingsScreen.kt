@@ -39,6 +39,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -98,6 +99,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -352,7 +354,12 @@ private fun SettingsHubPage(
                 icon = Icons.Default.Info,
                 title = s.tr("提醒健康与存储", "Reminders & Storage"),
                 summary = if (healthReady != null) {
-                    s.tr("电池状态：", "Battery: ") + (if (healthReady.isBatteryEffectivelyAllowed) s.tr("已放行 ✓", "Allowed ✓") else s.tr("待检查", "Check needed")) +
+                    val batteryAllowed = if (healthReady.isHonorOrHuaweiRom) {
+                        healthReady.isBatteryEffectivelyAllowed
+                    } else {
+                        healthReady.ignoringBatteryOptimizations
+                    }
+                    s.tr("电池状态：", "Battery: ") + (if (batteryAllowed) s.tr("已放行 ✓", "Allowed ✓") else s.tr("待检查", "Check needed")) +
                         (if (healthReady.notificationsGranted) " · " + s.tr("通知正常", "Notifications OK") else " · " + s.tr("通知未开", "Notifications off"))
                 } else {
                     s.tr("通知、闹钟、电池与存储空间状态", "Notification, alarm, battery & storage status")
@@ -469,7 +476,7 @@ private fun AppearancePage(
 ) {
     val s = CreaminiThemeTokens.strings
     val context = LocalContext.current
-    val hl = CreaminiThemeTokens.colors.activeHighlight
+    val quoteHl = CreaminiThemeTokens.colors.highlightPalette(prefs.highlightColorKey)
 
     val fontPickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let { viewModel.importCustomFont(it) }
@@ -544,8 +551,8 @@ private fun AppearancePage(
 
         SubPageSpacer()
 
-        // 6-color highlight palette
-        Text(s.tr("高亮色彩", "Highlight Palette"), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(bottom = 8.dp, start = 4.dp))
+        // 6-color highlight palette & app accent sync
+        Text(s.tr("引号高亮与强调色", "Quote Highlight & Accent Color"), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(bottom = 8.dp, start = 4.dp))
         SettingsGroupCard {
             Column(modifier = Modifier.padding(14.dp)) {
                 Text(
@@ -565,8 +572,8 @@ private fun AppearancePage(
 
             HairlineDivider()
             SwitchRow(
-                title = s.tr("同步为全 App 按钮与 Tab 主题强调色", "Use Highlight Color as App Accent"),
-                subtitle = s.tr("开启后按钮、选中态与 Tab 指示器将使用所选高亮色", "Buttons, selections and tabs adopt your highlight color"),
+                title = s.tr("同步为全 App 主题强调色", "Sync Highlight Color Across App UI"),
+                subtitle = s.tr("关闭时仅用于引号高亮与阅读荧光笔；开启后同步按钮、徽章与 Tab 强调色", "When off, applies only to quote highlights & reader highlighter; when on, syncs buttons, badges & tabs"),
                 checked = prefs.applyHighlightAsAppAccent,
                 onCheckedChange = { checked ->
                     viewModel.updatePrefs { it.copy(applyHighlightAsAppAccent = checked) }
@@ -610,7 +617,7 @@ private fun AppearancePage(
                         text = s.tr("“每一个认真记下的瞬间，都是生活发光的证据。”", "\"Every moment written down with care is proof that life glows.\""),
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Medium,
-                        color = hl.quoteInk
+                        color = quoteHl.quoteInk
                     )
                 }
             }
@@ -919,7 +926,7 @@ private fun MarkdownPage(
                                     text = "“重要的灵感总在不经意间闪现”",
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.Medium,
-                                    color = hl.quoteInk
+                                    color = extColors.highlightPalette(prefs.highlightColorKey).quoteInk
                                 )
                             }
                         }
@@ -964,10 +971,10 @@ private fun MarkdownPage(
             )
             HairlineDivider()
             SwitchRow(
-                title = s.tr("将引用块 > 识别为 AI 思考过程", "Treat Blockquotes (>) as AI Thinking"),
+                title = s.tr("将引用块 > 识别为思考内容", "Treat Blockquotes (>) as Thinking Blocks"),
                 subtitle = s.tr(
-                    "自动将行首 > 开头的整段内容折叠为思考卡片（适配 Kimi、DeepSeek 等导出格式）",
-                    "Auto-fold leading > blockquote paragraphs as collapsible thinking cards (Kimi, DeepSeek exports)"
+                    "将 Markdown 中行首 > 开头的引用段落自动折叠为思考卡片",
+                    "Auto-fold Markdown leading > blockquote paragraphs into collapsible thinking cards"
                 ),
                 checked = md.treatBlockquoteAsThinking,
                 onCheckedChange = { checked -> updateMd { it.copy(treatBlockquoteAsThinking = checked) } }
@@ -2102,39 +2109,39 @@ private fun DiagnosticsPage(
 
                 HairlineDivider()
 
-                // Battery whitelist — Honor MagicOS friendly
-                val effectiveBatteryOk = health.isBatteryEffectivelyAllowed || prefs.batteryOptimizationManuallyConfirmed
+                // Battery whitelist — clean AOSP status on standard ROMs; full helper on Honor / Huawei
                 Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(s.tr("电池优化白名单", "Battery Optimization Exemption"), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-                            Text(
-                                text = if (effectiveBatteryOk) s.tr("已放行 ✓ 后台提醒受保护", "Allowed ✓ Background reminders protected") else s.tr("待放行 — 建议完成下方设置", "Pending — complete steps below"),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (effectiveBatteryOk) okColor else MaterialTheme.colorScheme.error
-                            )
-                        }
-                        StatusDotPill(granted = effectiveBatteryOk)
-                    }
-
-                    Spacer(Modifier.height(10.dp))
-                    SubStatusRow(
-                        label = s.tr("系统 AOSP 电池白名单接口", "AOSP Battery API Status"),
-                        value = if (health.ignoringBatteryOptimizations) s.tr("已豁免", "Exempted") else s.tr("未豁免", "Not exempted"),
-                        active = health.ignoringBatteryOptimizations,
-                        okColor = okColor
-                    )
-                    SubStatusRow(
-                        label = s.tr("用户手动确认（系统管家）", "Manual Phone Manager Confirmation"),
-                        value = if (health.batteryManuallyConfirmed || prefs.batteryOptimizationManuallyConfirmed) s.tr("已确认", "Confirmed") else s.tr("未确认", "Not confirmed"),
-                        active = health.batteryManuallyConfirmed || prefs.batteryOptimizationManuallyConfirmed,
-                        okColor = okColor
-                    )
-
                     if (health.isHonorOrHuaweiRom) {
+                        val effectiveBatteryOk = health.isBatteryEffectivelyAllowed || prefs.batteryOptimizationManuallyConfirmed
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(s.tr("电池优化白名单", "Battery Optimization Exemption"), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                                Text(
+                                    text = if (effectiveBatteryOk) s.tr("已放行 ✓ 后台提醒受保护", "Allowed ✓ Background reminders protected") else s.tr("待放行 — 建议完成下方设置", "Pending — complete steps below"),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (effectiveBatteryOk) okColor else MaterialTheme.colorScheme.error
+                                )
+                            }
+                            StatusDotPill(granted = effectiveBatteryOk)
+                        }
+
+                        Spacer(Modifier.height(10.dp))
+                        SubStatusRow(
+                            label = s.tr("系统 AOSP 电池白名单接口", "AOSP Battery API Status"),
+                            value = if (health.ignoringBatteryOptimizations) s.tr("已豁免", "Exempted") else s.tr("未豁免", "Not exempted"),
+                            active = health.ignoringBatteryOptimizations,
+                            okColor = okColor
+                        )
+                        SubStatusRow(
+                            label = s.tr("用户手动确认（系统管家）", "Manual Phone Manager Confirmation"),
+                            value = if (health.batteryManuallyConfirmed || prefs.batteryOptimizationManuallyConfirmed) s.tr("已确认", "Confirmed") else s.tr("未确认", "Not confirmed"),
+                            active = health.batteryManuallyConfirmed || prefs.batteryOptimizationManuallyConfirmed,
+                            okColor = okColor
+                        )
+
                         Spacer(Modifier.height(8.dp))
                         Text(
                             text = s.tr(
@@ -2146,6 +2153,30 @@ private fun DiagnosticsPage(
                             modifier = Modifier
                                 .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
                                 .padding(10.dp)
+                        )
+                    } else {
+                        val batteryOk = health.ignoringBatteryOptimizations
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(s.tr("电池优化白名单", "Battery Optimization Exemption"), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                                Text(
+                                    text = if (batteryOk) s.tr("已放行 ✓ 后台提醒受保护", "Allowed ✓ Background reminders protected") else s.tr("待放行 — 建议完成下方设置", "Pending — complete steps below"),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (batteryOk) okColor else MaterialTheme.colorScheme.error
+                                )
+                            }
+                            StatusDotPill(granted = batteryOk)
+                        }
+
+                        Spacer(Modifier.height(10.dp))
+                        SubStatusRow(
+                            label = s.tr("系统电池白名单状态", "AOSP Battery Exemption"),
+                            value = if (batteryOk) s.tr("已豁免", "Exempted") else s.tr("未豁免", "Not exempted"),
+                            active = batteryOk,
+                            okColor = okColor
                         )
                     }
 
@@ -2163,24 +2194,48 @@ private fun DiagnosticsPage(
                     ) {
                         Text(s.tr("一键申请忽略电池优化", "Request Battery Exemption"), style = MaterialTheme.typography.labelLarge)
                     }
-                    Spacer(Modifier.height(6.dp))
-                    OutlinedButton(
-                        onClick = {
-                            startIntentSafely(context, viewModel.reminderScheduler.buildOemBackgroundLaunchIntent())
-                        },
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(s.tr("打开系统应用启动管理", "Open App Launch Settings"), style = MaterialTheme.typography.labelLarge)
+
+                    if (health.isHonorOrHuaweiRom) {
+                        Spacer(Modifier.height(6.dp))
+                        OutlinedButton(
+                            onClick = {
+                                startIntentSafely(context, viewModel.reminderScheduler.buildOemBackgroundLaunchIntent())
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(s.tr("打开系统应用启动管理", "Open App Launch Settings"), style = MaterialTheme.typography.labelLarge)
+                        }
                     }
                 }
 
-                HairlineDivider()
-                SwitchRow(
-                    title = s.tr("我已在荣耀/系统管家中允许后台运行", "Confirmed in Phone Manager"),
-                    subtitle = s.tr("手动确认后电池状态立即显示为已放行", "Confirming marks battery status as allowed"),
-                    checked = prefs.batteryOptimizationManuallyConfirmed,
-                    onCheckedChange = { checked -> viewModel.setBatteryManuallyConfirmed(checked) }
+                if (health.isHonorOrHuaweiRom) {
+                    HairlineDivider()
+                    SwitchRow(
+                        title = s.tr("我已在荣耀/系统管家中允许后台运行", "Confirmed in Phone Manager"),
+                        subtitle = s.tr("手动确认后电池状态立即显示为已放行", "Confirming marks battery status as allowed"),
+                        checked = prefs.batteryOptimizationManuallyConfirmed,
+                        onCheckedChange = { checked -> viewModel.setBatteryManuallyConfirmed(checked) }
+                    )
+                }
+            }
+
+            HairlineDivider()
+
+            // 5-second real test reminder diagnostics helper
+            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+                OutlinedButton(
+                    onClick = { viewModel.sendTestReminder() },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(s.tr("发送 5 秒后测试提醒", "Send 5s Test Reminder"), style = MaterialTheme.typography.labelLarge)
+                }
+                Text(
+                    text = s.tr("点击后 5 秒将收到一条真实测试通知，可随时验证定时提醒是否准时送达", "Schedules a real test notification to arrive in 5 seconds so you can verify timed delivery"),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 6.dp)
                 )
             }
         }
@@ -2299,7 +2354,12 @@ private fun SwitchRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = enabled) { onCheckedChange(!checked) }
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                role = Role.Switch,
+                onValueChange = onCheckedChange
+            )
             .padding(horizontal = 14.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -2318,7 +2378,7 @@ private fun SwitchRow(
                 )
             }
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled)
+        Switch(checked = checked, onCheckedChange = null, enabled = enabled)
     }
 }
 
