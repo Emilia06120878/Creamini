@@ -5,6 +5,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.creamini.core.data.db.NoteBodyStorage
 import com.creamini.core.data.markdown.MarkdownImportUtils
 import com.creamini.core.data.markdown.RichDocConverter
 import com.creamini.core.data.media.MediaStorageManager
@@ -25,13 +26,19 @@ import com.creamini.core.model.ThemeMode
 import com.creamini.core.model.newUuid
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -79,11 +86,13 @@ class MainViewModel @Inject constructor(
     private val mediaStorage: MediaStorageManager
 ) : ViewModel() {
 
-    val preferences: StateFlow<AppPreferences> = prefsRepo.preferencesFlow.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.Eagerly,
-        initialValue = AppPreferences()
-    )
+    val preferences: StateFlow<AppPreferences> = prefsRepo.preferencesFlow
+        .catch { emit(AppPreferences()) }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = AppPreferences()
+        )
 
     val inspirationStats: StateFlow<AppInspirationStats> = combine(
         noteRepository.observeMemos(),
@@ -143,9 +152,11 @@ class MainViewModel @Inject constructor(
         }
 
         val totalCharacters = memos.sumOf { note ->
-            note.title.count { !it.isWhitespace() } + note.plainText.count { !it.isWhitespace() }
+            note.title.count { !it.isWhitespace() } +
+                NoteBodyStorage.estimateNonWhitespaceCount(note.contentRaw, note.plainText)
         } + chats.sumOf { note ->
-            note.title.count { !it.isWhitespace() } + note.plainText.count { !it.isWhitespace() }
+            note.title.count { !it.isWhitespace() } +
+                NoteBodyStorage.estimateNonWhitespaceCount(note.contentRaw, note.plainText)
         }
 
         val topAiModels = chats
@@ -173,6 +184,8 @@ class MainViewModel @Inject constructor(
             last7DaysActivity = last7Days,
             topAiModels = topAiModels
         )
+    }.catch {
+        emit(AppInspirationStats())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppInspirationStats())
 
     fun completeOnboarding() {
@@ -223,71 +236,128 @@ class MainViewModel @Inject constructor(
     fun handleIncomingSharedText(subject: String?, text: String) {
         viewModelScope.launch {
             val trimmed = text.trim()
-            val looksLikeMarkdown = trimmed.contains("```") || trimmed.contains("\n## ") || trimmed.contains("<think>")
-            val blocks = if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
-                listOf(RichBlock.LinkCardBlock(url = trimmed, title = subject))
-            } else {
-                listOf(RichBlock.Paragraph(text = trimmed))
+            if (trimmed.isEmpty()) {
+                _navCommands.emit(AppNavCommand.ShowMessage("分享内容为空"))
+                return@launch
             }
-            val note = if (looksLikeMarkdown) {
-                Note(
-                    id = newUuid(),
-                    type = NoteType.AI_CHAT,
-                    title = subject?.takeIf { it.isNotBlank() } ?: MarkdownImportUtils.extractTitle(trimmed),
-                    contentRaw = trimmed,
-                    aiModelTag = MarkdownImportUtils.detectAiModel(trimmed)
-                )
-            } else {
-                Note(
-                    id = newUuid(),
-                    type = NoteType.MEMO_RICH,
-                    title = subject?.takeIf { it.isNotBlank() } ?: trimmed.lines().firstOrNull()?.take(40).orEmpty(),
-                    contentRaw = RichDocConverter.encode(RichDocument(blocks = blocks))
-                )
+            val result = runCatching {
+                withContext(Dispatchers.IO) {
+                    val looksLikeMarkdown = trimmed.contains("```") || trimmed.contains("\n## ") || trimmed.contains("<think>")
+                    val blocks = if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+                        listOf(RichBlock.LinkCardBlock(url = trimmed, title = subject))
+                    } else {
+                        listOf(RichBlock.Paragraph(text = trimmed))
+                    }
+                    val note = if (looksLikeMarkdown) {
+                        Note(
+                            id = newUuid(),
+                            type = NoteType.AI_CHAT,
+                            title = subject?.takeIf { it.isNotBlank() } ?: MarkdownImportUtils.extractTitle(trimmed),
+                            contentRaw = trimmed,
+                            aiModelTag = MarkdownImportUtils.detectAiModel(trimmed)
+                        )
+                    } else {
+                        Note(
+                            id = newUuid(),
+                            type = NoteType.MEMO_RICH,
+                            title = subject?.takeIf { it.isNotBlank() } ?: trimmed.lines().firstOrNull()?.take(40).orEmpty(),
+                            contentRaw = RichDocConverter.encode(RichDocument(blocks = blocks))
+                        )
+                    }
+                    noteRepository.saveNote(note)
+                }
             }
-            val saved = noteRepository.saveNote(note)
-            _navCommands.emit(AppNavCommand.OpenNote(saved.id, saved.type == NoteType.AI_CHAT))
-            _navCommands.emit(AppNavCommand.ShowMessage("已导入分享内容"))
+            result.onSuccess { saved ->
+                _navCommands.emit(AppNavCommand.OpenNote(saved.id, saved.type == NoteType.AI_CHAT))
+                _navCommands.emit(AppNavCommand.ShowMessage("已导入分享内容"))
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                _navCommands.emit(AppNavCommand.ShowMessage("导入分享内容失败：${err.localizedMessage ?: "未知错误"}"))
+            }
         }
+    }
+
+    private sealed interface IncomingUriOutcome {
+        data class Opened(val noteId: String, val isAiChat: Boolean, val message: String?) : IncomingUriOutcome
+        data class Error(val message: String) : IncomingUriOutcome
+    }
+
+    private sealed interface LimitedReadResult {
+        data class Success(val bytes: ByteArray) : LimitedReadResult
+        data object TooLarge : LimitedReadResult
     }
 
     fun handleIncomingUri(uri: Uri, mimeType: String?) {
         viewModelScope.launch {
-            val displayName = resolveDisplayName(uri)
-            val isImage = mimeType?.startsWith("image/") == true
-            if (isImage) {
-                val noteId = newUuid()
-                val asset = mediaStorage.importImage(noteId, uri, preferences.value.compressInsertedImages)
-                val doc = RichDocument(
-                    blocks = listOf(
-                        RichBlock.ImageBlock(assetId = asset.id, localPath = asset.localPath),
-                        RichBlock.Paragraph(text = "")
-                    )
-                )
-                val saved = noteRepository.saveNote(
-                    Note(
-                        id = noteId,
-                        type = NoteType.MEMO_RICH,
-                        title = displayName.substringBeforeLast('.').ifBlank { "图片备忘录" },
-                        contentRaw = RichDocConverter.encode(doc)
-                    )
-                )
-                _navCommands.emit(AppNavCommand.OpenNote(saved.id, isAiChat = false))
-            } else {
-                val bytes = runCatching {
-                    context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                }.getOrNull() ?: return@launch
-                val mdText = MarkdownImportUtils.decodeTextBytes(bytes)
-                val note = Note(
-                    id = newUuid(),
-                    type = NoteType.AI_CHAT,
-                    title = MarkdownImportUtils.extractTitle(mdText, displayName),
-                    contentRaw = mdText,
-                    aiModelTag = MarkdownImportUtils.detectAiModel(mdText, displayName)
-                )
-                val saved = noteRepository.saveNote(note)
-                _navCommands.emit(AppNavCommand.OpenNote(saved.id, isAiChat = true))
-                _navCommands.emit(AppNavCommand.ShowMessage("已导入 AI 聊天记录：${saved.title}"))
+            val compressImages = preferences.value.compressInsertedImages
+            val result = runCatching {
+                withContext(Dispatchers.IO) {
+                    val displayName = resolveDisplayName(uri)
+                    val isImage = mimeType?.startsWith("image/") == true
+                    if (isImage) {
+                        val noteId = newUuid()
+                        val asset = mediaStorage.importImage(noteId, uri, compressImages)
+                        val doc = RichDocument(
+                            blocks = listOf(
+                                RichBlock.ImageBlock(assetId = asset.id, localPath = asset.localPath),
+                                RichBlock.Paragraph(text = "")
+                            )
+                        )
+                        val saved = noteRepository.saveNote(
+                            Note(
+                                id = noteId,
+                                type = NoteType.MEMO_RICH,
+                                title = displayName.substringBeforeLast('.').ifBlank { "图片备忘录" },
+                                contentRaw = RichDocConverter.encode(doc)
+                            )
+                        )
+                        IncomingUriOutcome.Opened(saved.id, isAiChat = false, message = null)
+                    } else {
+                        val readResult = context.contentResolver.openInputStream(uri)?.use { stream ->
+                            readBytesLimited(stream, MAX_IMPORT_BYTES)
+                        } ?: return@withContext IncomingUriOutcome.Error("无法读取分享的文件")
+
+                        val bytes = when (readResult) {
+                            is LimitedReadResult.TooLarge -> {
+                                return@withContext IncomingUriOutcome.Error("文件过大（超过 25 MB），建议拆分后导入")
+                            }
+                            is LimitedReadResult.Success -> readResult.bytes
+                        }
+
+                        val mdText = MarkdownImportUtils.decodeTextBytes(bytes)
+                        if (mdText.isBlank()) {
+                            return@withContext IncomingUriOutcome.Error("导入的文件内容为空")
+                        }
+
+                        val note = Note(
+                            id = newUuid(),
+                            type = NoteType.AI_CHAT,
+                            title = MarkdownImportUtils.extractTitle(mdText, displayName),
+                            contentRaw = mdText,
+                            aiModelTag = MarkdownImportUtils.detectAiModel(mdText, displayName)
+                        )
+                        val saved = noteRepository.saveNote(note)
+                        IncomingUriOutcome.Opened(
+                            noteId = saved.id,
+                            isAiChat = true,
+                            message = "已导入 AI 聊天记录：${saved.title}"
+                        )
+                    }
+                }
+            }
+            result.onSuccess { outcome ->
+                when (outcome) {
+                    is IncomingUriOutcome.Opened -> {
+                        _navCommands.emit(AppNavCommand.OpenNote(outcome.noteId, isAiChat = outcome.isAiChat))
+                        outcome.message?.let { _navCommands.emit(AppNavCommand.ShowMessage(it)) }
+                    }
+                    is IncomingUriOutcome.Error -> {
+                        _navCommands.emit(AppNavCommand.ShowMessage(outcome.message))
+                    }
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                _navCommands.emit(AppNavCommand.ShowMessage("导入分享文件失败：${err.localizedMessage ?: "未知错误"}"))
             }
         }
     }
@@ -296,10 +366,35 @@ class MainViewModel @Inject constructor(
         viewModelScope.launch { _navCommands.emit(command) }
     }
 
-    private fun resolveDisplayName(uri: Uri): String {
-        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-            if (c.moveToFirst()) return c.getString(0) ?: "import.md"
+    private fun readBytesLimited(input: InputStream, maxBytes: Int = MAX_IMPORT_BYTES): LimitedReadResult {
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(16 * 1024)
+        var total = 0
+        while (true) {
+            val read = input.read(buffer)
+            if (read <= 0) break
+            total += read
+            if (total > maxBytes) return LimitedReadResult.TooLarge
+            out.write(buffer, 0, read)
         }
-        return uri.lastPathSegment?.substringAfterLast('/') ?: "import.md"
+        return LimitedReadResult.Success(out.toByteArray())
+    }
+
+    private fun resolveDisplayName(uri: Uri): String {
+        runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val name = c.getString(0)
+                    if (!name.isNullOrBlank()) return name
+                }
+            }
+        }
+        return runCatching {
+            uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+        }.getOrNull() ?: "import.md"
+    }
+
+    private companion object {
+        const val MAX_IMPORT_BYTES = 25 * 1024 * 1024
     }
 }

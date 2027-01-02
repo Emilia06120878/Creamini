@@ -30,13 +30,17 @@ import com.creamini.core.model.TodoItem
 import com.creamini.core.model.newUuid
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.File
 import javax.inject.Inject
 
@@ -74,15 +78,15 @@ class MemoViewModel @Inject constructor(
 
     init {
         viewModelScope.launch {
-            hasCrashDraft.value = noteRepo.getLatestCrashDraft() != null
+            hasCrashDraft.value = runCatching { noteRepo.getLatestCrashDraft() != null }.getOrDefault(false)
         }
     }
 
     val listState: StateFlow<MemoListUiState> = combine(
-        noteRepo.observeMemos(),
-        noteRepo.observeFolders(FolderScope.MEMO),
-        noteRepo.observeTags(),
-        noteRepo.observeTemplates(),
+        noteRepo.observeMemos().catch { emit(emptyList()) },
+        noteRepo.observeFolders(FolderScope.MEMO).catch { emit(emptyList()) },
+        noteRepo.observeTags().catch { emit(emptyList()) },
+        noteRepo.observeTemplates().catch { emit(emptyList()) },
         prefsRepo.preferencesFlow
     ) { memos, folders, tags, templates, prefs ->
         MemoListUiState(
@@ -120,9 +124,14 @@ class MemoViewModel @Inject constructor(
             hasCrashDraft = filter.hasCrashDraft
         )
     }.combine(
-        combine(noteRepo.observeArchived(), noteRepo.observeTrash()) { a, tr -> a to tr }
+        combine(
+            noteRepo.observeArchived().catch { emit(emptyList()) },
+            noteRepo.observeTrash().catch { emit(emptyList()) }
+        ) { a, tr -> a to tr }
     ) { state, (archived, trash) ->
         state.copy(archivedNotes = archived, trashNotes = trash)
+    }.catch {
+        emit(MemoListUiState())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), MemoListUiState())
 
     private data class FilterTuple(
@@ -407,14 +416,28 @@ class MemoViewModel @Inject constructor(
         }
     }
 
-    suspend fun importMarkdownMemo(uri: Uri): Note? {
-        val bytes = runCatching {
-            context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-        }.getOrNull() ?: return null
-        val text = MarkdownImportUtils.decodeTextBytes(bytes)
-        val title = MarkdownImportUtils.extractTitle(text, uri.lastPathSegment)
-        return noteRepo.saveNote(
-            Note(id = newUuid(), type = NoteType.MEMO_MD, title = title, contentRaw = text, folderId = selectedFolderId.value)
-        )
+    suspend fun importMarkdownMemo(uri: Uri): Note? = withContext(Dispatchers.IO) {
+        runCatching {
+            val maxBytes = 25 * 1024 * 1024
+            val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(16 * 1024)
+                var total = 0
+                while (true) {
+                    val read = stream.read(buf)
+                    if (read <= 0) break
+                    total += read
+                    if (total > maxBytes) return@use null
+                    out.write(buf, 0, read)
+                }
+                out.toByteArray()
+            } ?: return@runCatching null
+            val text = MarkdownImportUtils.decodeTextBytes(bytes)
+            if (text.isBlank()) return@runCatching null
+            val title = MarkdownImportUtils.extractTitle(text, uri.lastPathSegment)
+            noteRepo.saveNote(
+                Note(id = newUuid(), type = NoteType.MEMO_MD, title = title, contentRaw = text, folderId = selectedFolderId.value)
+            )
+        }.getOrNull()
     }
 }

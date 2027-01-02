@@ -12,6 +12,7 @@ import android.os.Looper
 import android.print.PrintAttributes
 import android.print.PrintManager
 import android.view.View
+import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -19,6 +20,7 @@ import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import androidx.webkit.WebViewAssetLoader
+import com.creamini.core.data.db.NoteBodyStorage
 import com.creamini.core.data.markdown.RichDocConverter
 import com.creamini.core.model.AiAnnotation
 import com.creamini.core.model.MarkdownRenderSettings
@@ -81,6 +83,14 @@ object NoteExporter {
             .take(80)
     }
 
+    private fun resolveMarkdown(context: Context, note: Note): String {
+        val resolvedRaw = NoteBodyStorage.resolveContentFromContext(context, note.contentRaw)
+        return when (note.type) {
+            NoteType.MEMO_RICH -> RichDocConverter.toMarkdown(note.title, RichDocConverter.decode(resolvedRaw))
+            NoteType.MEMO_MD, NoteType.AI_CHAT -> resolvedRaw
+        }
+    }
+
     fun toStandardMarkdown(note: Note): String {
         return when (note.type) {
             NoteType.MEMO_RICH -> RichDocConverter.toMarkdown(note.title, RichDocConverter.decode(note.contentRaw))
@@ -88,26 +98,54 @@ object NoteExporter {
         }
     }
 
-    fun copyPlainText(context: Context, note: Note) {
-        val text = buildString {
-            if (note.title.isNotBlank()) append(note.title).append("\n\n")
-            append(note.plainText.ifBlank { RichDocConverter.extractPlainText(note.type, note.contentRaw) })
+    fun toStandardMarkdown(context: Context, note: Note): String = resolveMarkdown(context, note)
+
+    private fun buildShareablePlainText(context: Context, note: Note): String {
+        val isPointer = NoteBodyStorage.isPointer(note.contentRaw)
+        val resolvedRaw = NoteBodyStorage.resolveContentFromContext(context, note.contentRaw)
+        val body = if (isPointer || note.plainText.isBlank() || resolvedRaw.length > 10_000) {
+            when (note.type) {
+                NoteType.MEMO_RICH -> RichDocConverter.extractPlainText(note.type, resolvedRaw)
+                    .ifBlank { toStandardMarkdown(context, note) }
+                NoteType.MEMO_MD, NoteType.AI_CHAT -> toStandardMarkdown(context, note)
+            }
+        } else {
+            note.plainText
         }
+        return buildString {
+            if (note.title.isNotBlank()) append(note.title).append("\n\n")
+            append(body)
+        }
+    }
+
+    fun copyPlainText(context: Context, note: Note) {
+        val text = buildShareablePlainText(context, note)
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText(note.title.ifBlank { "Creamini" }, text))
+        runCatching {
+            cm.setPrimaryClip(ClipData.newPlainText(note.title.ifBlank { "Creamini" }, text))
+        }.onFailure {
+            runCatching {
+                cm.setPrimaryClip(ClipData.newPlainText(note.title.ifBlank { "Creamini" }, text.take(250_000)))
+            }
+        }
     }
 
     fun sharePlainText(context: Context, note: Note) {
-        val text = buildString {
-            if (note.title.isNotBlank()) append(note.title).append("\n\n")
-            append(note.plainText.ifBlank { RichDocConverter.extractPlainText(note.type, note.contentRaw) })
+        val text = buildShareablePlainText(context, note)
+        if (text.length > 250_000) {
+            shareMarkdownFile(context, note)
+            return
         }
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
             putExtra(Intent.EXTRA_SUBJECT, note.title)
             putExtra(Intent.EXTRA_TEXT, text)
         }
-        context.startActivity(Intent.createChooser(intent, "分享文本 / Share Text"))
+        runCatching {
+            context.startActivity(Intent.createChooser(intent, "分享文本 / Share Text"))
+        }.onFailure {
+            runCatching { shareMarkdownFile(context, note) }
+        }
     }
 
     fun shareMarkdownFile(context: Context, note: Note) {
@@ -116,7 +154,7 @@ object NoteExporter {
             .replace(Regex("[\\\\/:*?\"<>|\\s]+"), "_")
             .take(64)
         val outFile = File(shareDir, "$safeName.md")
-        outFile.writeText(toStandardMarkdown(note), Charsets.UTF_8)
+        outFile.writeText(toStandardMarkdown(context, note), Charsets.UTF_8)
 
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
         val intent = Intent(Intent.ACTION_SEND).apply {
@@ -186,7 +224,7 @@ object NoteExporter {
         isEnglish: Boolean = false,
         onStatus: ((String) -> Unit)? = null
     ) {
-        val markdown = toStandardMarkdown(note)
+        val markdown = toStandardMarkdown(context, note)
         val jobName = sanitizeJobName(note.title)
 
         runOnMainThread {
@@ -245,6 +283,25 @@ object NoteExporter {
                 loadWithOverviewMode = true
             }
 
+            webView.addJavascriptInterface(
+                object {
+                    @JavascriptInterface
+                    fun getPendingMarkdownLength(): Int = markdown.length
+
+                    @JavascriptInterface
+                    fun getPendingMarkdownSlice(start: Int, length: Int): String {
+                        if (markdown.isEmpty() || length <= 0) return ""
+                        val safeStart = start.coerceIn(0, markdown.length)
+                        val safeEnd = (safeStart.toLong() + length.toLong())
+                            .coerceAtMost(markdown.length.toLong())
+                            .toInt()
+                        if (safeStart >= safeEnd) return ""
+                        return markdown.substring(safeStart, safeEnd)
+                    }
+                },
+                "AndroidBridge"
+            )
+
             // Explicit offscreen layout bounds so Chromium computes layout even when detached
             val widthPx = 1080
             val heightPx = 1920
@@ -257,8 +314,8 @@ object NoteExporter {
             val handledPageFinish = AtomicBoolean(false)
             val optionsJson = buildPrintRenderOptionsJson(markdownSettings, isEnglish)
             val cssJson = JSONObject(paperThemeCssVars).toString()
-            val mdQuoted = JSONObject.quote(markdown)
             val annJsonQuoted = JSONObject.quote(exportJson.encodeToString(annotations))
+            val useBridgeTransfer = markdown.length > 48_000
 
             fun triggerSystemPrint(view: WebView) {
                 if (currentGen != printGeneration) return
@@ -282,7 +339,7 @@ object NoteExporter {
                 }
             }
 
-            fun waitForReadyThenPrint(view: WebView, remainingChecks: Int) {
+            fun waitForReadyThenPrint(view: WebView, remainingChecks: Int, isFirstCheck: Boolean = false) {
                 if (currentGen != printGeneration) return
                 val runnable = Runnable {
                     if (currentGen != printGeneration) return@Runnable
@@ -300,7 +357,7 @@ object NoteExporter {
                     }
                 }
                 pendingPrintRunnable = runnable
-                mainHandler.postDelayed(runnable, if (remainingChecks == 3) 450L else 300L)
+                mainHandler.postDelayed(runnable, if (isFirstCheck) 450L else 300L)
             }
 
             webView.webViewClient = object : WebViewClient() {
@@ -311,12 +368,22 @@ object NoteExporter {
                 override fun onPageFinished(view: WebView, url: String) {
                     if (currentGen != printGeneration) return
                     if (!handledPageFinish.compareAndSet(false, true)) return
+                    val renderCall = if (useBridgeTransfer) {
+                        "window.CreaminiRenderer.renderFromBridge($annJsonQuoted, 0);"
+                    } else {
+                        val mdQuoted = JSONObject.quote(markdown)
+                        "window.CreaminiRenderer.render($mdQuoted, $annJsonQuoted, 0);"
+                    }
                     val js =
                         "window.CreaminiRenderer.applyOptions($optionsJson);" +
                             "window.CreaminiRenderer.applyTheme($cssJson);" +
-                            "window.CreaminiRenderer.render($mdQuoted, $annJsonQuoted, 0);"
+                            renderCall
                     view.evaluateJavascript(js) {
-                        waitForReadyThenPrint(view, remainingChecks = 3)
+                        waitForReadyThenPrint(
+                            view,
+                            remainingChecks = if (useBridgeTransfer) 10 else 3,
+                            isFirstCheck = true
+                        )
                     }
                 }
             }

@@ -58,6 +58,7 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Event
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.TaskAlt
@@ -148,10 +149,10 @@ import java.time.temporal.ChronoUnit
 import java.util.Locale
 import kotlin.math.abs
 
-private const val DEFAULT_HOUR_HEIGHT_DP = 60f
-private const val MIN_HOUR_HEIGHT_DP = 32f
-private const val MAX_HOUR_HEIGHT_DP = 120f
-private val TIME_GUTTER_WIDTH_DP = 52.dp
+internal const val DEFAULT_HOUR_HEIGHT_DP = 60f
+internal const val MIN_HOUR_HEIGHT_DP = 32f
+internal const val MAX_HOUR_HEIGHT_DP = 120f
+internal val TIME_GUTTER_WIDTH_DP = 52.dp
 private val CALENDAR_DAY_ROW_HEIGHT = 54.dp
 
 private const val MONTH_PAGER_COUNT = 2400
@@ -161,7 +162,7 @@ private const val WEEK_PAGER_CENTER = 2600
 private const val DAY_PAGER_COUNT = 7300
 private const val DAY_PAGER_CENTER = 3650
 
-private data class EventEditorLaunch(
+internal data class EventEditorLaunch(
     val existingEvent: CalendarEvent? = null,
     val initialDate: LocalDate = LocalDate.now(),
     val initialHour: Int = 9
@@ -179,12 +180,27 @@ fun CalendarScreen(
     onOpenTodoTab: () -> Unit,
     triggerNewEvent: Boolean,
     onConsumedNewEvent: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onOpenDayDetail: (LocalDate) -> Unit = {}
 ) {
     val state by viewModel.uiState.collectAsState()
     var editorLaunch by remember { mutableStateOf<EventEditorLaunch?>(null) }
     var editingTodoId by remember { mutableStateOf<String?>(null) }
     var timelineHourHeightDp by remember { mutableFloatStateOf(DEFAULT_HOUR_HEIGHT_DP) }
+
+    // Held above pagers so cell recomposition between tap 1 and tap 2 never drops double-tap state
+    val doubleTapDetector = remember { DayDoubleTapDetector() }
+    val haptic = LocalHapticFeedback.current
+    val latestOnOpenDayDetail by rememberUpdatedState(onOpenDayDetail)
+    val handleDayCellTap: (LocalDate) -> Unit = remember(viewModel, doubleTapDetector, haptic) {
+        { date ->
+            viewModel.selectDate(date)
+            if (doubleTapDetector.onTap(date)) {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                latestOnOpenDayDetail(date)
+            }
+        }
+    }
 
     val editingTodo = remember(editingTodoId, state.allTodos, state.selectedDayTodos) {
         val id = editingTodoId ?: return@remember null
@@ -214,13 +230,21 @@ fun CalendarScreen(
             state = state,
             isWeekStepMode = isWeekStepMode,
             onPrevPeriod = {
+                doubleTapDetector.reset()
                 if (isWeekStepMode) viewModel.shiftWeek(-1) else viewModel.shiftMonth(-1)
             },
             onNextPeriod = {
+                doubleTapDetector.reset()
                 if (isWeekStepMode) viewModel.shiftWeek(1) else viewModel.shiftMonth(1)
             },
-            onJumpToday = { viewModel.jumpToToday() },
-            onViewModeChange = { viewModel.setViewMode(it) },
+            onJumpToday = {
+                doubleTapDetector.reset()
+                viewModel.jumpToToday()
+            },
+            onViewModeChange = {
+                doubleTapDetector.reset()
+                viewModel.setViewMode(it)
+            },
             onToggleNotesOverlay = { viewModel.toggleNotesOverlay() }
         )
 
@@ -229,6 +253,8 @@ fun CalendarScreen(
                 MonthWeekAgendaContent(
                     state = state,
                     onSelectDate = { viewModel.selectDate(it) },
+                    onDayCellTap = handleDayCellTap,
+                    onOpenDayDetail = { latestOnOpenDayDetail(state.selectedDate) },
                     onSelectMonth = { viewModel.selectMonth(it) },
                     onSetWeekCollapsed = { viewModel.setWeekCollapsed(it) },
                     onEditEvent = { ev -> editorLaunch = EventEditorLaunch(existingEvent = ev) },
@@ -274,6 +300,7 @@ fun CalendarScreen(
                     hourHeightDp = timelineHourHeightDp,
                     onHourHeightChange = { timelineHourHeightDp = it.coerceIn(MIN_HOUR_HEIGHT_DP, MAX_HOUR_HEIGHT_DP) },
                     onSelectDate = { viewModel.selectDate(it) },
+                    onDayHeaderTap = handleDayCellTap,
                     onEditEvent = { ev -> editorLaunch = EventEditorLaunch(existingEvent = ev) },
                     onToggleTodo = { viewModel.toggleTodoCompleted(it) },
                     onEditTodo = { todo -> editingTodoId = todo.id },
@@ -507,6 +534,8 @@ private fun SyncPagerWithState(
 private fun MonthWeekAgendaContent(
     state: CalendarUiState,
     onSelectDate: (LocalDate) -> Unit,
+    onDayCellTap: (LocalDate) -> Unit,
+    onOpenDayDetail: () -> Unit,
     onSelectMonth: (YearMonth) -> Unit,
     onSetWeekCollapsed: (Boolean) -> Unit,
     onEditEvent: (CalendarEvent) -> Unit,
@@ -643,7 +672,7 @@ private fun MonthWeekAgendaContent(
                         CalendarMonthPagerGrid(
                             state = state,
                             today = today,
-                            onSelectDate = onSelectDate,
+                            onDayTap = onDayCellTap,
                             onSelectMonth = onSelectMonth
                         )
                     }
@@ -653,7 +682,8 @@ private fun MonthWeekAgendaContent(
                             CalendarWeekPagerStrip(
                                 state = state,
                                 today = today,
-                                onSelectDate = onSelectDate
+                                onSelectDate = onSelectDate,
+                                onDayTap = onDayCellTap
                             )
                         }
                     }
@@ -663,7 +693,7 @@ private fun MonthWeekAgendaContent(
                             state = state,
                             today = today,
                             expandProgress = progress,
-                            onSelectDate = onSelectDate
+                            onDayTap = onDayCellTap
                         )
                     }
                 }
@@ -699,12 +729,13 @@ private fun MonthWeekAgendaContent(
 
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-        // Selected Date Lunar & Holiday Summary Bar
+        // Selected Date Lunar & Holiday Summary Bar (tap to open full-screen day detail)
         SelectedDateSummaryBar(
             date = state.selectedDate,
             customHolidayJson = state.customHolidayJson,
             eventCount = state.selectedDayEvents.size,
-            todoCount = state.selectedDayTodos.size
+            todoCount = state.selectedDayTodos.size,
+            onOpenDayDetail = onOpenDayDetail
         )
 
         // Unified Scrollable Agenda List
@@ -856,7 +887,7 @@ private fun MonthWeekAgendaContent(
 private fun CalendarMonthPagerGrid(
     state: CalendarUiState,
     today: LocalDate,
-    onSelectDate: (LocalDate) -> Unit,
+    onDayTap: (LocalDate) -> Unit,
     onSelectMonth: (YearMonth) -> Unit
 ) {
     val anchorMonth = remember { YearMonth.now() }
@@ -899,7 +930,7 @@ private fun CalendarMonthPagerGrid(
                             customHolidayJson = state.customHolidayJson,
                             events = state.monthEventMarkers[date].orEmpty(),
                             todos = state.monthTodoMarkers[date].orEmpty(),
-                            onClick = { onSelectDate(date) },
+                            onClick = { onDayTap(date) },
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -913,7 +944,8 @@ private fun CalendarMonthPagerGrid(
 private fun CalendarWeekPagerStrip(
     state: CalendarUiState,
     today: LocalDate,
-    onSelectDate: (LocalDate) -> Unit
+    onSelectDate: (LocalDate) -> Unit,
+    onDayTap: (LocalDate) -> Unit
 ) {
     val anchorWeekStart = remember(state.weekStartsOnMonday) {
         startOfWeek(today, state.weekStartsOnMonday)
@@ -961,7 +993,7 @@ private fun CalendarWeekPagerStrip(
                     customHolidayJson = state.customHolidayJson,
                     events = state.monthEventMarkers[date].orEmpty(),
                     todos = state.monthTodoMarkers[date].orEmpty(),
-                    onClick = { onSelectDate(date) },
+                    onClick = { onDayTap(date) },
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -974,7 +1006,7 @@ private fun TransitioningMonthGrid(
     state: CalendarUiState,
     today: LocalDate,
     expandProgress: Float,
-    onSelectDate: (LocalDate) -> Unit
+    onDayTap: (LocalDate) -> Unit
 ) {
     val weeks = remember(state.visibleMonth, state.weekStartsOnMonday) {
         buildMonthWeeks(state.visibleMonth, state.weekStartsOnMonday)
@@ -1024,7 +1056,7 @@ private fun TransitioningMonthGrid(
                                 customHolidayJson = state.customHolidayJson,
                                 events = state.monthEventMarkers[date].orEmpty(),
                                 todos = state.monthTodoMarkers[date].orEmpty(),
-                                onClick = { onSelectDate(date) },
+                                onClick = { onDayTap(date) },
                                 modifier = Modifier.weight(1f)
                             )
                         }
@@ -1220,7 +1252,8 @@ private fun SelectedDateSummaryBar(
     date: LocalDate,
     customHolidayJson: String?,
     eventCount: Int,
-    todoCount: Int
+    todoCount: Int,
+    onOpenDayDetail: () -> Unit
 ) {
     val s = CreaminiThemeTokens.strings
     val lunar = remember(date) { safeSolarToLunar(date) }
@@ -1246,6 +1279,7 @@ private fun SelectedDateSummaryBar(
     val totalItems = eventCount + todoCount
 
     Surface(
+        onClick = onOpenDayDetail,
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.48f),
         modifier = Modifier.fillMaxWidth()
     ) {
@@ -1286,18 +1320,25 @@ private fun SelectedDateSummaryBar(
                     }
                 }
             }
+            Icon(
+                imageVector = Icons.Default.OpenInFull,
+                contentDescription = s.tr("全屏查看当日日程与待办", "Open full-screen day schedule"),
+                tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.8f),
+                modifier = Modifier.size(15.dp)
+            )
         }
     }
 }
 
 @Composable
-private fun AgendaEventCard(
+internal fun AgendaEventCard(
     occurrence: EventOccurrence,
     use24HourClock: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val s = CreaminiThemeTokens.strings
+    val hl = CreaminiThemeTokens.colors.activeHighlight
     val event = occurrence.event
     val timeLabel = remember(occurrence, use24HourClock, s.isEn) {
         if (event.isAllDay) {
@@ -1318,12 +1359,28 @@ private fun AgendaEventCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(
-                text = timeLabel,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.primary
-            )
+            if (event.isAllDay) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = hl.softBg,
+                    border = BorderStroke(0.75.dp, hl.border.copy(alpha = 0.45f))
+                ) {
+                    Text(
+                        text = timeLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = hl.ink,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                    )
+                }
+            } else {
+                Text(
+                    text = timeLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
             if (event.recurrence != null) {
                 Icon(
                     imageVector = Icons.Default.Repeat,
@@ -1336,7 +1393,7 @@ private fun AgendaEventCard(
                 Icon(
                     imageVector = Icons.Default.NotificationsActive,
                     contentDescription = s.tr("提醒", "Reminder"),
-                    tint = CreaminiThemeTokens.colors.activeHighlight.ink,
+                    tint = hl.ink,
                     modifier = Modifier.size(13.dp)
                 )
             }
@@ -1373,7 +1430,7 @@ private fun AgendaEventCard(
 }
 
 @Composable
-private fun AgendaTodoCard(
+internal fun AgendaTodoCard(
     todo: TodoItem,
     use24HourClock: Boolean,
     onToggle: () -> Unit,
@@ -1417,6 +1474,15 @@ private fun AgendaTodoCard(
                         MaterialTheme.colorScheme.onSurface
                     }
                 )
+                if (todo.notes.isNotBlank()) {
+                    Text(
+                        text = todo.notes.replace(Regex("\\s+"), " ").trim(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -1461,7 +1527,7 @@ private fun AgendaTodoCard(
 }
 
 @Composable
-private fun AgendaNoteCard(
+internal fun AgendaNoteCard(
     note: Note,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
@@ -1788,6 +1854,7 @@ private fun WeekTimelineContent(
     hourHeightDp: Float,
     onHourHeightChange: (Float) -> Unit,
     onSelectDate: (LocalDate) -> Unit,
+    onDayHeaderTap: (LocalDate) -> Unit,
     onEditEvent: (CalendarEvent) -> Unit,
     onToggleTodo: (TodoItem) -> Unit,
     onEditTodo: (TodoItem) -> Unit,
@@ -1886,7 +1953,7 @@ private fun WeekTimelineContent(
                                         else -> Color.Transparent
                                     }
                                 )
-                                .clickable { onSelectDate(d) }
+                                .clickable { onDayHeaderTap(d) }
                                 .padding(vertical = 4.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
@@ -2067,7 +2134,7 @@ private fun WeekTimelineContent(
  * Resolves all event occurrences intersecting [date], hitting the precomputed +/- 1 month map in O(1)
  * and falling back to on-demand expansion only if a fast multi-month fling exceeds the window.
  */
-private fun resolveOccurrencesForDate(
+internal fun resolveOccurrencesForDate(
     state: CalendarUiState,
     date: LocalDate,
     zone: ZoneId
@@ -2096,7 +2163,7 @@ private fun resolveOccurrencesForDate(
     return result.sortedBy { it.startMillis }
 }
 
-private fun resolveTimedTodosForDate(
+internal fun resolveTimedTodosForDate(
     state: CalendarUiState,
     date: LocalDate,
     zone: ZoneId
@@ -2119,7 +2186,7 @@ private fun resolveTimedTodosForDate(
  * [HorizontalPager] swipes, and child click targets 100% untouched.
  */
 @Composable
-private fun Modifier.twoFingerPinchZoom(
+internal fun Modifier.twoFingerPinchZoom(
     currentValue: Float,
     minValue: Float,
     maxValue: Float,
@@ -2163,7 +2230,7 @@ private fun Modifier.twoFingerPinchZoom(
 }
 
 @Composable
-private fun TimelineZoomPill(
+internal fun TimelineZoomPill(
     hourHeightDp: Float,
     visible: Boolean,
     onReset: () -> Unit,
@@ -2210,7 +2277,7 @@ private fun TimelineZoomPill(
 }
 
 @Composable
-private fun TimelineHourGutter(
+internal fun TimelineHourGutter(
     hourHeightDp: Dp,
     use24HourClock: Boolean
 ) {
@@ -2238,7 +2305,7 @@ private fun TimelineHourGutter(
 }
 
 @Composable
-private fun CurrentTimeLineIndicator(hourHeightDp: Dp) {
+internal fun CurrentTimeLineIndicator(hourHeightDp: Dp) {
     val now = LocalTime.now()
     val minutes = now.hour * 60 + now.minute
     val yOffset = hourHeightDp * (minutes / 60f)
@@ -2265,12 +2332,12 @@ private fun CurrentTimeLineIndicator(hourHeightDp: Dp) {
     }
 }
 
-private sealed interface TimelineSlotItem {
+internal sealed interface TimelineSlotItem {
     data class EventSlot(val occurrence: EventOccurrence) : TimelineSlotItem
     data class TodoSlot(val todo: TodoItem, val dueMillis: Long) : TimelineSlotItem
 }
 
-private data class LaidOutTimelineBlock(
+internal data class LaidOutTimelineBlock(
     val item: TimelineSlotItem,
     val startMinute: Int,
     val endMinute: Int,
@@ -2278,7 +2345,7 @@ private data class LaidOutTimelineBlock(
     val totalCols: Int
 )
 
-private fun layoutTimelineSlotsForDay(
+internal fun layoutTimelineSlotsForDay(
     events: List<EventOccurrence>,
     timedTodos: List<TodoItem>,
     date: LocalDate,
@@ -2365,7 +2432,7 @@ private fun layoutTimelineSlotsForDay(
 }
 
 @Composable
-private fun TimelineEventBlockView(
+internal fun TimelineEventBlockView(
     block: LaidOutTimelineBlock,
     occurrence: EventOccurrence,
     hourHeightDp: Dp,
@@ -2431,7 +2498,7 @@ private fun TimelineEventBlockView(
  * with live interactive completion toggle and tap-to-reschedule/edit.
  */
 @Composable
-private fun TimelineTodoBlockView(
+internal fun TimelineTodoBlockView(
     block: LaidOutTimelineBlock,
     todo: TodoItem,
     hourHeightDp: Dp,
@@ -2547,31 +2614,43 @@ private fun TimelineTodoBlockView(
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-private fun CalendarTodoQuickEditSheet(
-    todo: TodoItem,
+internal fun CalendarTodoQuickEditSheet(
+    todo: TodoItem?,
     use24HourClock: Boolean,
     weekStartsOnMonday: Boolean,
     customHolidayJson: String?,
     onDismiss: () -> Unit,
     onSave: (TodoItem) -> Unit,
-    onDelete: (String) -> Unit
+    onDelete: (String) -> Unit,
+    initialDate: LocalDate = LocalDate.now()
 ) {
     val s = CreaminiThemeTokens.strings
     val hl = CreaminiThemeTokens.colors.activeHighlight
     val zone = remember { ZoneId.systemDefault() }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-
-    var title by remember(todo.id) { mutableStateOf(todo.title) }
-    var notes by remember(todo.id) { mutableStateOf(todo.notes) }
-    var priority by remember(todo.id) { mutableStateOf(todo.priority) }
-    var isCompleted by remember(todo.id) { mutableStateOf(todo.isCompleted) }
-    var dueAtMillis by remember(todo.id) { mutableStateOf(todo.dueAtMillis) }
-    var hasDueTime by remember(todo.id) { mutableStateOf(todo.hasDueTime) }
-    var reminderOffsetMinutes by remember(todo.id) {
-        mutableStateOf(inferReminderOffsetMinutes(todo.dueAtMillis, todo.hasDueTime, todo.reminderAtMillis, zone))
+    val isNew = todo == null
+    val sheetKey = todo?.id ?: "new_${initialDate.toEpochDay()}"
+    val defaultDueAtMillis = remember(todo?.id, initialDate, zone) {
+        todo?.dueAtMillis ?: buildPrefilledDueMillisForDay(initialDate, hasTime = false, zone = zone)
     }
-    var reminderAtMillis by remember(todo.id) { mutableStateOf(todo.reminderAtMillis) }
-    var recurrence by remember(todo.id) { mutableStateOf(todo.recurrence) }
+
+    var title by remember(sheetKey) { mutableStateOf(todo?.title.orEmpty()) }
+    var notes by remember(sheetKey) { mutableStateOf(todo?.notes.orEmpty()) }
+    var priority by remember(sheetKey) { mutableStateOf(todo?.priority ?: TodoPriority.NONE) }
+    var isCompleted by remember(sheetKey) { mutableStateOf(todo?.isCompleted ?: false) }
+    var dueAtMillis by remember(sheetKey) { mutableStateOf<Long?>(defaultDueAtMillis) }
+    var hasDueTime by remember(sheetKey) { mutableStateOf(todo?.hasDueTime ?: false) }
+    var reminderOffsetMinutes by remember(sheetKey) {
+        mutableStateOf(
+            if (todo != null) {
+                inferReminderOffsetMinutes(todo.dueAtMillis, todo.hasDueTime, todo.reminderAtMillis, zone)
+            } else {
+                null
+            }
+        )
+    }
+    var reminderAtMillis by remember(sheetKey) { mutableStateOf(todo?.reminderAtMillis) }
+    var recurrence by remember(sheetKey) { mutableStateOf(todo?.recurrence) }
     var showSchedulePicker by remember { mutableStateOf(false) }
     var showConfirmDelete by remember { mutableStateOf(false) }
 
@@ -2611,13 +2690,15 @@ private fun CalendarTodoQuickEditSheet(
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = s.tr("编辑待办", "Edit Todo"),
+                    text = if (isNew) s.tr("新建待办", "New Todo") else s.tr("编辑待办", "Edit Todo"),
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.weight(1f)
                 )
-                TextButton(onClick = { showConfirmDelete = true }) {
-                    Text(s.delete, color = MaterialTheme.colorScheme.error)
+                if (todo != null) {
+                    TextButton(onClick = { showConfirmDelete = true }) {
+                        Text(s.delete, color = MaterialTheme.colorScheme.error)
+                    }
                 }
             }
 
@@ -2625,6 +2706,7 @@ private fun CalendarTodoQuickEditSheet(
                 value = title,
                 onValueChange = { title = it },
                 label = { Text(s.tr("待办标题", "Title")) },
+                placeholder = { Text(s.tr("例如：提交周报、买牛奶", "e.g. Submit report, Buy milk")) },
                 singleLine = true,
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth()
@@ -2640,17 +2722,19 @@ private fun CalendarTodoQuickEditSheet(
                 modifier = Modifier.fillMaxWidth()
             )
 
-            // Completion toggle
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = s.tr("标记为已完成", "Mark as completed"),
-                    style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.weight(1f)
-                )
-                Switch(checked = isCompleted, onCheckedChange = { isCompleted = it })
+            if (todo != null) {
+                // Completion toggle
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = s.tr("标记为已完成", "Mark as completed"),
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(checked = isCompleted, onCheckedChange = { isCompleted = it })
+                }
             }
 
             // Unified Schedule Picker Trigger Card
@@ -2737,25 +2821,43 @@ private fun CalendarTodoQuickEditSheet(
                 }
                 Button(
                     onClick = {
-                        onSave(
+                        val cleanTitle = title.trim()
+                        if (cleanTitle.isEmpty()) return@Button
+                        val effectiveHasTime = if (dueAtMillis == null) false else hasDueTime
+                        val effectiveReminder = if (dueAtMillis == null) null else reminderAtMillis
+                        val result = if (todo != null) {
                             todo.copy(
-                                title = title.trim().ifBlank { todo.title },
+                                title = cleanTitle,
                                 notes = notes.trim(),
                                 priority = priority,
                                 isCompleted = isCompleted,
                                 completedAtMillis = if (isCompleted) (todo.completedAtMillis ?: System.currentTimeMillis()) else null,
                                 dueAtMillis = dueAtMillis,
-                                hasDueTime = if (dueAtMillis == null) false else hasDueTime,
-                                reminderAtMillis = reminderAtMillis,
+                                hasDueTime = effectiveHasTime,
+                                reminderAtMillis = effectiveReminder,
                                 recurrence = recurrence
                             )
-                        )
+                        } else {
+                            TodoItem(
+                                title = cleanTitle,
+                                notes = notes.trim(),
+                                priority = priority,
+                                dueAtMillis = dueAtMillis,
+                                hasDueTime = effectiveHasTime,
+                                reminderAtMillis = effectiveReminder,
+                                recurrence = recurrence
+                            )
+                        }
+                        onSave(result)
                     },
                     enabled = title.isNotBlank(),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.weight(1.4f)
                 ) {
-                    Text(s.tr("保存修改", "Save Changes"), fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = if (isNew) s.tr("创建待办", "Create Todo") else s.tr("保存修改", "Save Changes"),
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
             }
         }
@@ -2786,7 +2888,7 @@ private fun CalendarTodoQuickEditSheet(
         )
     }
 
-    if (showConfirmDelete) {
+    if (showConfirmDelete && todo != null) {
         CreaminiConfirmDialog(
             title = s.tr("删除这条待办？", "Delete this todo?"),
             message = s.tr("「${todo.title}」将被移除，无法撤销。", "\"${todo.title}\" will be permanently removed."),
@@ -3373,13 +3475,13 @@ private fun buildMonthWeeks(month: YearMonth, weekStartsOnMonday: Boolean): List
     }
 }
 
-private fun formatTimeMillis(millis: Long, use24HourClock: Boolean): String {
+internal fun formatTimeMillis(millis: Long, use24HourClock: Boolean): String {
     val time = Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()).toLocalTime()
     val pattern = if (use24HourClock) "HH:mm" else "h:mm a"
     return time.format(DateTimeFormatter.ofPattern(pattern, Locale.US))
 }
 
-private fun formatHourLabel(hour: Int, use24HourClock: Boolean): String {
+internal fun formatHourLabel(hour: Int, use24HourClock: Boolean): String {
     return if (use24HourClock) {
         String.format(Locale.US, "%02d:00", hour)
     } else {
@@ -3411,7 +3513,7 @@ private fun formatHourShort(hour: Int, use24HourClock: Boolean, s: CreaminiStrin
     }
 }
 
-private fun weekdayLabel(dayOfWeek: DayOfWeek, s: CreaminiStrings): String = when (dayOfWeek) {
+internal fun weekdayLabel(dayOfWeek: DayOfWeek, s: CreaminiStrings): String = when (dayOfWeek) {
     DayOfWeek.MONDAY -> s.tr("星期一", "Monday")
     DayOfWeek.TUESDAY -> s.tr("星期二", "Tuesday")
     DayOfWeek.WEDNESDAY -> s.tr("星期三", "Wednesday")
@@ -3421,7 +3523,7 @@ private fun weekdayLabel(dayOfWeek: DayOfWeek, s: CreaminiStrings): String = whe
     DayOfWeek.SUNDAY -> s.tr("星期日", "Sunday")
 }
 
-private fun shortWeekdayLabel(dayOfWeek: DayOfWeek, s: CreaminiStrings): String = when (dayOfWeek) {
+internal fun shortWeekdayLabel(dayOfWeek: DayOfWeek, s: CreaminiStrings): String = when (dayOfWeek) {
     DayOfWeek.MONDAY -> s.tr("周一", "Mon")
     DayOfWeek.TUESDAY -> s.tr("周二", "Tue")
     DayOfWeek.WEDNESDAY -> s.tr("周三", "Wed")

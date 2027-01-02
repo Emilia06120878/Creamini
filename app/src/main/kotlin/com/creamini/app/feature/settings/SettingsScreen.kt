@@ -2,11 +2,14 @@ package com.creamini.app.feature.settings
 
 import android.Manifest
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -22,6 +25,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -118,6 +122,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.creamini.app.feature.onboarding.WhatsNewChangelogDialog
 import com.creamini.app.feature.vault.PinBiometricGateScreen
+import com.creamini.core.data.crash.CrashLogStore
 import com.creamini.core.designsystem.components.CreaminiCard
 import com.creamini.core.designsystem.components.CreaminiConfirmDialog
 import com.creamini.core.designsystem.components.HighlightColorPickerRow
@@ -2002,12 +2007,16 @@ private fun DiagnosticsPage(
     val feedback by viewModel.feedback.collectAsState()
     val health = feedback.reminderHealth
     val okColor = CreaminiThemeTokens.colors.success
+    var lastCrashLog by remember { mutableStateOf(runCatching { CrashLogStore.readLastCrash(context) }.getOrNull()) }
 
     LaunchedEffect(Unit) { viewModel.refreshDiagnostics() }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) viewModel.refreshDiagnostics()
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshDiagnostics()
+                lastCrashLog = runCatching { CrashLogStore.readLastCrash(context) }.getOrNull()
+            }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
@@ -2018,6 +2027,92 @@ private fun DiagnosticsPage(
     }
 
     Column(modifier = SubPageModifier()) {
+        val crashText = lastCrashLog
+        if (!crashText.isNullOrBlank()) {
+            Text(
+                text = s.tr("崩溃诊断日志", "Crash Diagnostic Log"),
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(bottom = 8.dp, start = 4.dp)
+            )
+            SettingsGroupCard {
+                Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+                    Text(
+                        text = s.tr(
+                            "检测到上次异常退出记录，可一键复制完整堆栈用于排查（仅保存在本机）。",
+                            "A recent crash record was captured locally. Copy the full stack trace for troubleshooting."
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    val previewLines = remember(crashText) {
+                        val lines = crashText.lines()
+                        if (lines.size > 20) {
+                            lines.take(20).joinToString("\n") + "\n…"
+                        } else {
+                            crashText
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
+                            .horizontalScroll(rememberScrollState())
+                            .padding(10.dp)
+                    ) {
+                        Text(
+                            text = previewLines,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp
+                            ),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(ClipData.newPlainText("Creamini Crash Log", crashText))
+                                Toast.makeText(
+                                    context,
+                                    s.tr("已复制崩溃诊断日志", "Crash log copied"),
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(s.tr("复制日志", "Copy Log"), style = MaterialTheme.typography.labelLarge)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                CrashLogStore.clearLastCrash(context)
+                                lastCrashLog = null
+                                Toast.makeText(
+                                    context,
+                                    s.tr("已清除崩溃日志", "Crash log cleared"),
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(s.tr("清除", "Clear"), style = MaterialTheme.typography.labelLarge)
+                        }
+                    }
+                }
+            }
+            SubPageSpacer()
+        }
+
         Text(s.tr("提醒健康检查", "Reminder Health"), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(bottom = 8.dp, start = 4.dp))
         SettingsGroupCard {
             Row(

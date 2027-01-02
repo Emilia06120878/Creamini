@@ -8,6 +8,7 @@ import com.creamini.core.data.db.CreaminiDatabase
 import com.creamini.core.data.db.FolderEntity
 import com.creamini.core.data.db.ItemLinkEntity
 import com.creamini.core.data.db.MediaAssetEntity
+import com.creamini.core.data.db.NoteBodyStorage
 import com.creamini.core.data.db.NoteEntity
 import com.creamini.core.data.db.NoteTagCrossRef
 import com.creamini.core.data.db.NoteTemplateEntity
@@ -76,6 +77,7 @@ class LocalBackupManager @Inject constructor(
     private val mediaStorage: MediaStorageManager,
     private val searchRepository: SearchRepository,
     private val reminderScheduler: ReminderScheduler,
+    private val bodyStorage: NoteBodyStorage,
     private val json: Json
 ) {
     suspend fun exportFullZip(outputStream: OutputStream): Int = withContext(Dispatchers.IO) {
@@ -103,8 +105,9 @@ class LocalBackupManager @Inject constructor(
             },
             tags = database.tagDao().getAll().map { TagBackup(it.id, it.name, it.createdAt, it.updatedAt) },
             notes = database.noteDao().getAllRaw().map {
+                val resolvedRaw = bodyStorage.resolveContent(it.contentRaw)
                 NoteBackup(
-                    it.id, it.type, it.title, it.contentRaw, it.plainText, it.folderId, it.colorKey,
+                    it.id, it.type, it.title, resolvedRaw, it.plainText, it.folderId, it.colorKey,
                     it.aiModelTag, it.readProgress, it.isPinned, it.isStarred, it.isArchived,
                     it.isPrivate, it.sortOrder, it.contentHash, it.createdAt, it.updatedAt, it.deletedAt
                 )
@@ -200,10 +203,15 @@ class LocalBackupManager @Inject constructor(
         })
         database.tagDao().upsertAll(snapshot.tags.map { TagEntity(it.id, it.name, it.createdAt, it.updatedAt) })
         database.noteDao().upsertAll(snapshot.notes.map {
+            val typeEnum = runCatching { NoteType.valueOf(it.type) }.getOrDefault(NoteType.MEMO_MD)
+            val actualRaw = bodyStorage.resolveContent(it.contentRaw)
+            val fullPlain = RichDocConverter.extractPlainText(typeEnum, actualRaw).ifBlank { it.plainText }
+            val prepared = bodyStorage.prepareNoteForDb(it.id, actualRaw, fullPlain)
+            val hash = it.contentHash.ifBlank { RichDocConverter.sha256(actualRaw) }
             NoteEntity(
-                it.id, it.type, it.title, it.contentRaw, it.plainText, it.folderId, it.colorKey,
+                it.id, it.type, it.title, prepared.dbContentRaw, prepared.dbPlainText, it.folderId, it.colorKey,
                 it.aiModelTag, it.readProgress, null, it.isPinned, it.isStarred, it.isArchived,
-                it.isPrivate, false, it.sortOrder, it.contentHash, null, false, false, false, false,
+                it.isPrivate, false, it.sortOrder, hash, null, false, false, false, false,
                 it.createdAt, it.updatedAt, it.deletedAt
             )
         })
@@ -269,10 +277,11 @@ class LocalBackupManager @Inject constructor(
                         suffix++
                     }
 
+                    val resolvedRaw = bodyStorage.resolveContent(note.contentRaw)
                     val mdContent = if (note.type == NoteType.MEMO_RICH.name) {
-                        RichDocConverter.toMarkdown(note.title, RichDocConverter.decode(note.contentRaw), "./assets")
+                        RichDocConverter.toMarkdown(note.title, RichDocConverter.decode(resolvedRaw), "./assets")
                     } else {
-                        note.contentRaw
+                        resolvedRaw
                     }
                     zos.putNextEntry(ZipEntry(path))
                     zos.write(mdContent.toByteArray(Charsets.UTF_8))

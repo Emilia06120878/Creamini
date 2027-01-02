@@ -2,8 +2,11 @@ package com.creamini.core.data.di
 
 import android.content.Context
 import androidx.room.Room
+import androidx.room.RoomDatabase
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.creamini.core.data.db.CreaminiDatabase
 import com.creamini.core.data.db.MediaAssetDao
+import com.creamini.core.data.db.NoteBodyStorage
 import com.creamini.core.data.markdown.LinkPreviewFetcher
 import com.creamini.core.data.sync.WebDavClient
 import dagger.Module
@@ -36,7 +39,14 @@ object DataModule {
             context,
             CreaminiDatabase::class.java,
             "creamini.db"
-        ).build()
+        )
+            .addCallback(object : RoomDatabase.Callback() {
+                override fun onOpen(db: SupportSQLiteDatabase) {
+                    super.onOpen(db)
+                    NoteBodyStorage.repairOversizedRowsOnOpen(context, db)
+                }
+            })
+            .build()
     }
 
     @Provides

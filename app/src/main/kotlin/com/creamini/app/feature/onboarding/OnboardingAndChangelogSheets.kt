@@ -439,7 +439,7 @@ private fun PermissionStatusBadge(granted: Boolean) {
 }
 
 /**
- * v0.1.3 What's New dialog — concise, warm bilingual release notes.
+ * v0.1.5 What's New dialog — concise, warm bilingual release notes.
  */
 @Composable
 fun WhatsNewChangelogDialog(onDismiss: () -> Unit) {
@@ -448,59 +448,43 @@ fun WhatsNewChangelogDialog(onDismiss: () -> Unit) {
 
     val items = listOf(
         ChangelogItem(
-            emoji = "🔍",
-            title = s.tr("全局搜索全面重构", "Global Search Rebuilt"),
+            emoji = "📅",
+            title = s.tr("日历双击直达全屏当日日程与待办", "Double-Tap Any Day for Full-Screen Planner"),
             body = s.tr(
-                "完美识别备忘录标题，支持中英文、子串与多词混合检索，告别结果闪退消失；搜索栏为刘海屏留足安全间距。",
-                "Accurately matches memo titles with Chinese/English substring and multi-word search, eliminates flickering results, and adds safe cutout spacing for the search bar."
+                "在月/周日历或周轴日期栏双击任意一天，立即进入该日的全屏日程安排与待办编辑界面，支持快建待办、完整日程编辑、24 小时时间轴切换与前后日滑动。",
+                "Double-tap any date in Month, Week, or Week Timeline to open a dedicated full-screen workspace for that day's schedules, quick/full todos, and 24-hour timeline."
             )
         ),
         ChangelogItem(
-            emoji = "🔔",
-            title = s.tr("定时提醒可靠性深度升级", "Deeper Reminder Reliability"),
+            emoji = "🧩",
+            title = s.tr("修复 AI 长文本切换 Markdown 编辑崩溃", "Crash-Proof Continuous Markdown Editor"),
             body = s.tr(
-                "支持 Android 14/15 精准闹钟与兜底提醒，修复全天与重复日程提醒；新增 1 分钟精细调时与设置页 5 秒测试提醒。",
-                "Android 14/15 exact alarms with fallback delivery, fixed all-day and recurring event reminders, plus 1-minute time tuning and a 5-second test reminder in Settings."
+                "切换 Markdown 编辑（</>）时自动将内嵌 Base64 图片编码折叠为简洁占位标记（顶部可点选预览，保存无损还原），并以完整连续编辑器流畅编辑超长文档，告别满屏编码乱码与闪退。",
+                "Markdown edit mode automatically folds inline Base64 image blobs into clean placeholders (tap to preview, auto-restored on save) inside a smooth continuous editor built for massive docs."
             )
         ),
         ChangelogItem(
-            emoji = "🖍️",
-            title = s.tr("AI 记录高亮与批注修复", "AI Chat Highlights & Annotations Fixed"),
+            emoji = "🖼️",
+            title = s.tr("AI 记录图片点击全屏大图预览", "Tap-to-View Fullscreen AI Images"),
             body = s.tr(
-                "支持跨格式、跨段落选中高亮并原地无闪烁更新；点击批注即可直达原文位置。",
-                "Cross-format, cross-paragraph selection highlights update in place without flicker, and tapping an annotation jumps straight to its source text."
+                "阅读 AI 对话时轻点任意图片即可全屏沉浸查看，兼容内嵌 Base64、SVG、本地与在线图片，并支持多图前后切换与高分辨率内存防溢出保护。",
+                "Tap any image inside AI records to inspect it fullscreen — supporting inline Base64, SVG, local, and remote images with gallery navigation and OOM-safe decoding."
             )
         ),
         ChangelogItem(
-            emoji = "📄",
-            title = s.tr("AI 记录 PDF 导出修复", "AI Chat PDF Export Fixed"),
+            emoji = "🤏",
+            title = s.tr("AI 记录全场景双指捏合缩放", "Two-Finger Pinch-to-Zoom Everywhere in AI Chats"),
             body = s.tr(
-                "修复导出按键无响应问题，完整保留排版并支持公式与代码矢量打印导出。",
-                "Fixes unresponsive export buttons with complete layout preserved and vector printing for math formulas and code blocks."
-            )
-        ),
-        ChangelogItem(
-            emoji = "🎨",
-            title = s.tr("引号高亮与主题强调色独立解耦", "Decoupled Quote Highlight & App Accent"),
-            body = s.tr(
-                "关闭全 App 强调色同步后立即恢复主题原生配色，引号仍保留所选高亮色，开关响应更精准。",
-                "Turning off app-wide accent sync immediately restores the theme's native colors while quotes keep your chosen highlight, with crisper toggle response."
-            )
-        ),
-        ChangelogItem(
-            emoji = "📱",
-            title = s.tr("设备自适应权限引导与文案精简", "Device-Aware Permissions & Cleaner Copy"),
-            body = s.tr(
-                "非荣耀/华为机型不再显示无关 ROM 设置；Markdown `>` 引用块思考识别描述去品牌化。",
-                "Non-Honor/Huawei phones no longer see irrelevant ROM settings, and Markdown > blockquote thinking detection copy is purely format-based."
+                "大图灯箱支持 1x–6x 跟手中心捏合缩放、拖拽平移与双击放大；阅读正文与源码模式同样支持双指捏合无级缩放并一键复位。",
+                "Pinch-to-zoom (1x–6x) with focal anchoring, panning, and double-tap zoom inside the image lightbox, plus smooth two-finger zoom in AI reader prose, code blocks, and source view."
             )
         ),
         ChangelogItem(
             emoji = "🛡️",
-            title = s.tr("无损继承 v0.1.2 全部数据", "Lossless Upgrade from v0.1.2"),
+            title = s.tr("含超长文档存储修复与无损升级", "Includes Large-Doc Storage Hardening & Lossless Upgrade"),
             body = s.tr(
-                "所有备忘录、AI 记录、待办、日程、批注与个性化设置自动完整保留。",
-                "Every memo, AI chat, todo, event, annotation and personalization setting is preserved automatically."
+                "包含超长 AI 记录外置存储自愈、后台导入防闪退与崩溃日志诊断，完整继承此前所有备忘录、AI 记录、待办、日程与个性化设置。",
+                "Includes oversized-note file externalization, safe background imports, and local crash logs — preserving all memos, AI chats, todos, events, and settings seamlessly."
             )
         )
     )
@@ -512,7 +496,7 @@ fun WhatsNewChangelogDialog(onDismiss: () -> Unit) {
         title = {
             Column {
                 Text(
-                    text = "Creamini v0.1.3",
+                    text = "Creamini v0.1.5",
                     style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurface

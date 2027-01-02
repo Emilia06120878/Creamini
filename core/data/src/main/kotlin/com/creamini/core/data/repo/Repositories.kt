@@ -7,6 +7,7 @@ import com.creamini.core.data.db.CreaminiDatabase
 import com.creamini.core.data.db.DraftRecoveryEntity
 import com.creamini.core.data.db.FolderEntity
 import com.creamini.core.data.db.ItemLinkEntity
+import com.creamini.core.data.db.NoteBodyStorage
 import com.creamini.core.data.db.NoteEntity
 import com.creamini.core.data.db.NoteTagCrossRef
 import com.creamini.core.data.db.NoteTemplateEntity
@@ -57,7 +58,8 @@ import javax.inject.Singleton
 @Singleton
 class NoteRepository @Inject constructor(
     private val db: CreaminiDatabase,
-    private val reminderScheduler: ReminderScheduler
+    private val reminderScheduler: ReminderScheduler,
+    private val bodyStorage: NoteBodyStorage
 ) {
     fun observeMemos(): Flow<List<Note>> = db.noteDao().observeActiveMemos().map { list ->
         list.map { it.toDomain(db.tagDao().getTagsForNote(it.id)) }
@@ -80,7 +82,11 @@ class NoteRepository @Inject constructor(
     }
 
     fun observeNote(id: String): Flow<Note?> = db.noteDao().observeById(id).map { entity ->
-        entity?.toDomain(db.tagDao().getTagsForNote(entity.id))
+        entity?.let {
+            val tags = db.tagDao().getTagsForNote(it.id)
+            val hydratedRaw = withContext(Dispatchers.IO) { bodyStorage.resolveContent(it.contentRaw) }
+            it.toDomain(tags, resolvedContentRaw = hydratedRaw)
+        }
     }
 
     fun observeNotesInRange(startMillis: Long, endMillis: Long): Flow<List<Note>> =
@@ -88,16 +94,23 @@ class NoteRepository @Inject constructor(
             list.map { it.toDomain(emptyList()) }
         }
 
-    suspend fun getNote(id: String): Note? = db.noteDao().getById(id)?.let {
-        it.toDomain(db.tagDao().getTagsForNote(it.id))
+    suspend fun getNote(id: String): Note? = db.noteDao().getById(id)?.let { entity ->
+        val tags = db.tagDao().getTagsForNote(entity.id)
+        val hydratedRaw = withContext(Dispatchers.IO) { bodyStorage.resolveContent(entity.contentRaw) }
+        entity.toDomain(tags, resolvedContentRaw = hydratedRaw)
     }
 
     suspend fun findDuplicateByHash(contentRaw: String, type: NoteType): Note? {
-        val hash = RichDocConverter.sha256(contentRaw)
+        val actualRaw = if (NoteBodyStorage.isPointer(contentRaw)) {
+            withContext(Dispatchers.IO) { bodyStorage.resolveContent(contentRaw) }
+        } else {
+            contentRaw
+        }
+        val hash = RichDocConverter.sha256(actualRaw)
         return db.noteDao().findByHash(hash, type.name)?.toDomain(emptyList())
     }
 
-    suspend fun saveNote(note: Note): Note {
+    suspend fun saveNote(note: Note): Note = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
         val existing = db.noteDao().getById(note.id)
         val effectiveSortOrder = if (existing == null && note.type == NoteType.AI_CHAT && note.sortOrder == 0) {
@@ -105,9 +118,15 @@ class NoteRepository @Inject constructor(
         } else {
             note.sortOrder
         }
-        val plain = RichDocConverter.extractPlainText(note.type, note.contentRaw)
-        val hash = RichDocConverter.sha256(note.contentRaw)
-        val richBlocks = if (note.type == NoteType.MEMO_RICH) RichDocConverter.decode(note.contentRaw).blocks else emptyList()
+        val actualRaw = if (NoteBodyStorage.isPointer(note.contentRaw)) {
+            bodyStorage.resolveContent(note.contentRaw)
+        } else {
+            note.contentRaw
+        }
+        val fullPlain = RichDocConverter.extractPlainText(note.type, actualRaw)
+        val hash = RichDocConverter.sha256(actualRaw)
+        val prepared = bodyStorage.prepareNoteForDb(note.id, actualRaw, fullPlain)
+        val richBlocks = if (note.type == NoteType.MEMO_RICH) RichDocConverter.decode(actualRaw).blocks else emptyList()
         val thumb = richBlocks.filterIsInstance<RichBlock.ImageBlock>().firstOrNull()?.localPath
             ?: richBlocks.filterIsInstance<RichBlock.SketchBlock>().firstOrNull()?.previewPath
             ?: note.thumbnailPath
@@ -115,8 +134,8 @@ class NoteRepository @Inject constructor(
             id = note.id,
             type = note.type.name,
             title = note.title,
-            contentRaw = note.contentRaw,
-            plainText = plain,
+            contentRaw = prepared.dbContentRaw,
+            plainText = prepared.dbPlainText,
             folderId = note.folderId,
             colorKey = note.colorKey.name,
             aiModelTag = note.aiModelTag,
@@ -141,18 +160,35 @@ class NoteRepository @Inject constructor(
         db.noteDao().upsert(entity)
         indexNoteForSearch(entity)
         db.draftRecoveryDao().clear(note.id)
-        return entity.toDomain(note.tags.map { TagEntity(it.id, it.name, it.createdAt, it.updatedAt) })
-    }
-
-    suspend fun saveDraftRecovery(noteId: String, type: NoteType, title: String, contentRaw: String) {
-        db.draftRecoveryDao().save(
-            DraftRecoveryEntity(noteId, type.name, title, contentRaw, System.currentTimeMillis())
+        bodyStorage.deleteDraftBodyFile(note.id)
+        entity.toDomain(
+            tags = note.tags.map { TagEntity(it.id, it.name, it.createdAt, it.updatedAt) },
+            resolvedContentRaw = actualRaw
         )
     }
 
-    suspend fun getLatestCrashDraft(): DraftRecoveryEntity? = db.draftRecoveryDao().getLatest()
+    suspend fun saveDraftRecovery(noteId: String, type: NoteType, title: String, contentRaw: String) =
+        withContext(Dispatchers.IO) {
+            val dbContentRaw = bodyStorage.prepareDraftForDb(noteId, contentRaw)
+            db.draftRecoveryDao().save(
+                DraftRecoveryEntity(noteId, type.name, title, dbContentRaw, System.currentTimeMillis())
+            )
+        }
 
-    suspend fun clearDraft(noteId: String) = db.draftRecoveryDao().clear(noteId)
+    suspend fun getLatestCrashDraft(): DraftRecoveryEntity? = withContext(Dispatchers.IO) {
+        db.draftRecoveryDao().getLatest()?.let { draft ->
+            if (NoteBodyStorage.isPointer(draft.contentRaw)) {
+                draft.copy(contentRaw = bodyStorage.resolveContent(draft.contentRaw))
+            } else {
+                draft
+            }
+        }
+    }
+
+    suspend fun clearDraft(noteId: String) = withContext(Dispatchers.IO) {
+        db.draftRecoveryDao().clear(noteId)
+        bodyStorage.deleteDraftBodyFile(noteId)
+    }
 
     suspend fun updateReadProgress(noteId: String, progress: Float, anchor: String?) {
         db.noteDao().updateReadProgress(noteId, progress.coerceIn(0f, 1f), anchor)
@@ -202,23 +238,40 @@ class NoteRepository @Inject constructor(
         ids.forEach { id -> db.noteDao().getById(id)?.let { indexNoteForSearch(it) } }
     }
 
-    suspend fun hardDelete(ids: List<String>) {
+    suspend fun hardDelete(ids: List<String>) = withContext(Dispatchers.IO) {
         db.noteDao().hardDelete(ids)
         ids.forEach { id ->
+            bodyStorage.deleteNoteBodyFile(id)
+            bodyStorage.deleteDraftBodyFile(id)
             db.mediaAssetDao().deleteForNote(id)
             db.searchDao().deleteByKey("MEMO:$id")
             db.searchDao().deleteByKey("AI_CHAT:$id")
         }
     }
 
-    suspend fun purgeExpiredTrash(days: Int = 30): Int {
+    suspend fun purgeExpiredTrash(days: Int = 30): Int = withContext(Dispatchers.IO) {
         val cutoff = System.currentTimeMillis() - days * 86_400_000L
-        return db.noteDao().purgeExpiredTrash(cutoff)
+        val expiredIds = db.noteDao().getAllRaw()
+            .filter { it.deletedAt != null && it.deletedAt < cutoff }
+            .map { it.id }
+        val purged = db.noteDao().purgeExpiredTrash(cutoff)
+        expiredIds.forEach { id ->
+            bodyStorage.deleteNoteBodyFile(id)
+            bodyStorage.deleteDraftBodyFile(id)
+        }
+        purged
     }
 
-    suspend fun wipeAllPrivateNotes() {
+    suspend fun wipeAllPrivateNotes() = withContext(Dispatchers.IO) {
+        val privateIds = db.noteDao().getAllRaw()
+            .filter { it.isPrivate }
+            .map { it.id }
         db.noteDao().deleteAllPrivateNotes()
         db.searchDao().deletePrivateMeta()
+        privateIds.forEach { id ->
+            bodyStorage.deleteNoteBodyFile(id)
+            bodyStorage.deleteDraftBodyFile(id)
+        }
     }
 
     // Folders & Tags
@@ -351,12 +404,12 @@ class NoteRepository @Inject constructor(
             return
         }
         val tagNames = db.tagDao().getTagsForNote(note.id).joinToString(" ") { it.name }
-        val effectivePlain = resolveNotePlainText(note)
+        val effectivePlain = resolveNotePlainTextForIndex(note, bodyStorage)
         val combinedBody = buildString {
             if (tagNames.isNotBlank()) append(tagNames).append(' ')
             if (!note.aiModelTag.isNullOrBlank()) append(note.aiModelTag).append(' ')
-            append(effectivePlain.take(20_000))
-        }
+            append(effectivePlain.take(NoteBodyStorage.MAX_SQLITE_PLAIN_TEXT_CHARS))
+        }.take(NoteBodyStorage.MAX_SQLITE_PLAIN_TEXT_CHARS + 512)
         db.searchDao().replaceIndexItem(
             SearchIndexMetaEntity(
                 itemKey = key,
@@ -374,11 +427,14 @@ class NoteRepository @Inject constructor(
         )
     }
 
-    private fun NoteEntity.toDomain(tags: List<TagEntity>): Note = Note(
+    private fun NoteEntity.toDomain(
+        tags: List<TagEntity>,
+        resolvedContentRaw: String = contentRaw
+    ): Note = Note(
         id = id,
         type = runCatching { NoteType.valueOf(type) }.getOrDefault(NoteType.MEMO_RICH),
         title = title,
-        contentRaw = contentRaw,
+        contentRaw = resolvedContentRaw,
         plainText = plainText,
         folderId = folderId,
         colorKey = runCatching { CardColorKey.valueOf(colorKey) }.getOrDefault(CardColorKey.DEFAULT),
@@ -548,7 +604,10 @@ class TodoRepository @Inject constructor(
             return
         }
         val subtasksText = db.todoDao().getSubtasks(entity.id).joinToString(" ") { it.title }
-        val combinedBody = listOf(entity.notes, subtasksText).filter { it.isNotBlank() }.joinToString(" ")
+        val combinedBody = listOf(entity.notes, subtasksText)
+            .filter { it.isNotBlank() }
+            .joinToString(" ")
+            .take(NoteBodyStorage.MAX_SQLITE_PLAIN_TEXT_CHARS)
         db.searchDao().replaceIndexItem(
             SearchIndexMetaEntity(
                 itemKey = key,
@@ -679,7 +738,9 @@ class CalendarRepository @Inject constructor(
                 itemId = entity.id,
                 isPrivate = false,
                 titleTokens = ChineseTokenizer.tokenizeForIndex(entity.title),
-                bodyTokens = ChineseTokenizer.tokenizeForIndex("${entity.location} ${entity.description}"),
+                bodyTokens = ChineseTokenizer.tokenizeForIndex(
+                    "${entity.location} ${entity.description}".take(NoteBodyStorage.MAX_SQLITE_PLAIN_TEXT_CHARS)
+                ),
                 titleRaw = entity.title,
                 snippetSource = "${entity.location} ${entity.description}".trim().take(240),
                 colorKey = entity.colorKey,
@@ -709,9 +770,25 @@ class CalendarRepository @Inject constructor(
 
 internal fun resolveNotePlainText(note: NoteEntity): String {
     if (note.plainText.isNotBlank()) return note.plainText
-    if (note.contentRaw.isBlank()) return ""
+    if (note.contentRaw.isBlank() || NoteBodyStorage.isPointer(note.contentRaw)) return ""
     val type = runCatching { NoteType.valueOf(note.type) }.getOrDefault(NoteType.MEMO_RICH)
     return RichDocConverter.extractPlainText(type, note.contentRaw)
+}
+
+internal fun resolveNotePlainTextForIndex(note: NoteEntity, bodyStorage: NoteBodyStorage): String {
+    if (note.plainText.isNotBlank()) {
+        return note.plainText.take(NoteBodyStorage.MAX_SQLITE_PLAIN_TEXT_CHARS)
+    }
+    if (note.contentRaw.isBlank()) return ""
+    val raw = if (NoteBodyStorage.isPointer(note.contentRaw)) {
+        bodyStorage.resolveContent(note.contentRaw)
+    } else {
+        note.contentRaw
+    }
+    if (raw.isBlank()) return ""
+    val type = runCatching { NoteType.valueOf(note.type) }.getOrDefault(NoteType.MEMO_RICH)
+    return RichDocConverter.extractPlainText(type, raw.take(NoteBodyStorage.MAX_SQLITE_PLAIN_TEXT_CHARS * 2))
+        .take(NoteBodyStorage.MAX_SQLITE_PLAIN_TEXT_CHARS)
 }
 
 /**
@@ -756,23 +833,22 @@ object SearchMatchEngine {
             "$l #$l"
         }
         val auxLower = auxFields.joinToString(" ").lowercase()
-        val combinedLower = buildString {
-            append(titleLower)
-            if (auxLower.isNotEmpty()) append('\n').append(auxLower)
-            if (tagsLower.isNotEmpty()) append('\n').append(tagsLower)
-            if (bodyLower.isNotEmpty()) append('\n').append(bodyLower)
+        val allTermsMatch = terms.all { term ->
+            titleLower.contains(term) ||
+                auxLower.contains(term) ||
+                tagsLower.contains(term) ||
+                bodyLower.contains(term)
         }
-
-        val allTermsMatch = terms.all { term -> combinedLower.contains(term) }
         val titleCollapsed = if (useCollapsed) collapseSeparators(titleLower) else ""
-        val bodyCollapsed = if (useCollapsed) collapseSeparators(bodyLower) else ""
         val auxAndTagsCollapsed = if (useCollapsed) collapseSeparators("$auxLower $tagsLower") else ""
-        val combinedCollapsed = if (useCollapsed) "$titleCollapsed$auxAndTagsCollapsed$bodyCollapsed" else ""
+        val bodyCollapsed by lazy(LazyThreadSafetyMode.NONE) {
+            if (useCollapsed) collapseSeparators(bodyLower) else ""
+        }
         val collapsedMatch = useCollapsed && (
             titleCollapsed.contains(collapsedQuery) ||
                 auxAndTagsCollapsed.contains(collapsedQuery) ||
                 bodyCollapsed.contains(collapsedQuery) ||
-                combinedCollapsed.contains(collapsedQuery)
+                "$titleCollapsed$auxAndTagsCollapsed$bodyCollapsed".contains(collapsedQuery)
             )
 
         if (!allTermsMatch && !collapsedMatch) return null
@@ -828,6 +904,27 @@ object SearchMatchEngine {
         auxFields: List<String>,
         snippetPrefixFallback: String?
     ): String {
+        // Fast path for huge multi-MB externalized notes: avoid regex-normalizing the entire body
+        // when we can locate the match directly and normalize only a small surrounding window.
+        if (body.length > 50_000) {
+            val directIdx = body.indexOf(rawQuery, ignoreCase = true)
+            if (directIdx >= 0) {
+                return windowAroundRawBody(body, directIdx, rawQuery.length)
+            }
+            var earliestRawIdx = Int.MAX_VALUE
+            var earliestRawLen = 0
+            for (term in terms) {
+                val idx = body.indexOf(term, ignoreCase = true)
+                if (idx >= 0 && idx < earliestRawIdx) {
+                    earliestRawIdx = idx
+                    earliestRawLen = term.length
+                }
+            }
+            if (earliestRawIdx != Int.MAX_VALUE) {
+                return windowAroundRawBody(body, earliestRawIdx, earliestRawLen)
+            }
+        }
+
         val cleanBody = body.replace(Regex("\\s+"), " ").trim()
         if (cleanBody.isNotEmpty()) {
             // 1. Direct full-query match in body
@@ -899,6 +996,27 @@ object SearchMatchEngine {
         return "$prefix${text.substring(start, end)}$suffix"
     }
 
+    private fun windowAroundRawBody(body: String, rawStart: Int, rawLen: Int): String {
+        val sliceStart = (rawStart - 120).coerceAtLeast(0)
+        val sliceEnd = (rawStart + rawLen + 180).coerceAtMost(body.length)
+        val leadingText = body.substring(sliceStart, rawStart).replace(Regex("\\s+"), " ")
+        val matchedText = body.substring(rawStart, (rawStart + rawLen).coerceAtMost(body.length))
+            .replace(Regex("\\s+"), " ")
+        val trailingText = body.substring((rawStart + rawLen).coerceAtMost(body.length), sliceEnd)
+            .replace(Regex("\\s+"), " ")
+        val keptBefore = if (leadingText.length > 28) leadingText.takeLast(28) else leadingText.trimStart()
+        val keptAfter = if (trailingText.length > 72) trailingText.take(72) else trailingText.trimEnd()
+        val hasPrefix = sliceStart > 0 || leadingText.length > 28
+        val hasSuffix = sliceEnd < body.length || trailingText.length > 72
+        return buildString {
+            if (hasPrefix) append('…')
+            append(keptBefore)
+            append(matchedText)
+            append(keptAfter)
+            if (hasSuffix) append('…')
+        }
+    }
+
     /**
      * Finds the inclusive `[start, end]` character index range in [source] whose separator-collapsed
      * text matches [collapsedQuery] (case-insensitively).
@@ -928,7 +1046,8 @@ object SearchMatchEngine {
 
 @Singleton
 class SearchRepository @Inject constructor(
-    private val db: CreaminiDatabase
+    private val db: CreaminiDatabase,
+    private val bodyStorage: NoteBodyStorage
 ) {
     fun observeHistory(): Flow<List<String>> = db.searchDao().observeHistory().map { list -> list.map { it.query } }
 
@@ -960,12 +1079,12 @@ class SearchRepository @Inject constructor(
             val tagNames = noteTagsByNoteId[note.id].orEmpty()
                 .mapNotNull { allTagsById[it]?.name }
                 .joinToString(" ")
-            val plain = resolveNotePlainText(note)
+            val plain = resolveNotePlainTextForIndex(note, bodyStorage)
             val combinedBody = buildString {
                 if (tagNames.isNotBlank()) append(tagNames).append(' ')
                 if (!note.aiModelTag.isNullOrBlank()) append(note.aiModelTag).append(' ')
-                append(plain.take(20_000))
-            }
+                append(plain.take(NoteBodyStorage.MAX_SQLITE_PLAIN_TEXT_CHARS))
+            }.take(NoteBodyStorage.MAX_SQLITE_PLAIN_TEXT_CHARS + 512)
             metaItems.add(
                 SearchIndexMetaEntity(
                     itemKey = "$itemType:${note.id}",
@@ -986,7 +1105,10 @@ class SearchRepository @Inject constructor(
         for (todo in db.todoDao().getAllRaw()) {
             if (todo.deletedAt != null) continue
             val subtasksText = subtasksByTodoId[todo.id].orEmpty().joinToString(" ") { it.title }
-            val combinedBody = listOf(todo.notes, subtasksText).filter { it.isNotBlank() }.joinToString(" ")
+            val combinedBody = listOf(todo.notes, subtasksText)
+                .filter { it.isNotBlank() }
+                .joinToString(" ")
+                .take(NoteBodyStorage.MAX_SQLITE_PLAIN_TEXT_CHARS)
             val colorKey = todo.listId?.let { todoListColorById[it] } ?: CardColorKey.DEFAULT.name
             metaItems.add(
                 SearchIndexMetaEntity(
@@ -1014,7 +1136,9 @@ class SearchRepository @Inject constructor(
                     itemId = event.id,
                     isPrivate = false,
                     titleTokens = ChineseTokenizer.tokenizeForIndex(event.title),
-                    bodyTokens = ChineseTokenizer.tokenizeForIndex("${event.location} ${event.description}"),
+                    bodyTokens = ChineseTokenizer.tokenizeForIndex(
+                        "${event.location} ${event.description}".take(NoteBodyStorage.MAX_SQLITE_PLAIN_TEXT_CHARS)
+                    ),
                     titleRaw = event.title,
                     snippetSource = "${event.location} ${event.description}".trim().take(240),
                     colorKey = event.colorKey,
@@ -1092,7 +1216,7 @@ class SearchRepository @Inject constructor(
                         continue
                     }
                     val attachedTagNames = attachedTagIds.mapNotNull { allTagsById[it]?.name }
-                    val plainBody = resolveNotePlainText(note)
+                    val plainBody = resolveNoteSearchBody(note)
                     val aux = listOfNotNull(note.aiModelTag?.takeIf { it.isNotBlank() })
 
                     val evaluation = SearchMatchEngine.evaluate(
@@ -1208,4 +1332,19 @@ class SearchRepository @Inject constructor(
                     .thenByDescending { it.item.timestampMillis }
             ).take(200).map { it.item }
         }
+
+    private fun resolveNoteSearchBody(note: NoteEntity): String {
+        if (NoteBodyStorage.isPointer(note.contentRaw)) {
+            val resolved = bodyStorage.resolveContent(note.contentRaw)
+            if (resolved.isNotBlank()) {
+                return if (note.type == NoteType.MEMO_RICH.name) {
+                    RichDocConverter.extractPlainText(NoteType.MEMO_RICH, resolved)
+                } else {
+                    resolved
+                }
+            }
+            return note.plainText
+        }
+        return resolveNotePlainText(note)
+    }
 }

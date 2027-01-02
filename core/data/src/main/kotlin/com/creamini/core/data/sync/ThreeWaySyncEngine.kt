@@ -2,6 +2,7 @@ package com.creamini.core.data.sync
 
 import android.os.Build
 import com.creamini.core.data.db.CreaminiDatabase
+import com.creamini.core.data.db.NoteBodyStorage
 import com.creamini.core.data.db.NoteEntity
 import com.creamini.core.data.db.SyncStateEntity
 import com.creamini.core.data.markdown.RichDocConverter
@@ -90,6 +91,7 @@ class ThreeWaySyncEngine @Inject constructor(
     private val database: CreaminiDatabase,
     private val webDavClient: WebDavClient,
     private val searchRepository: SearchRepository,
+    private val bodyStorage: NoteBodyStorage,
     private val json: Json
 ) {
     private val deviceLabel: String
@@ -173,10 +175,10 @@ class ThreeWaySyncEngine @Inject constructor(
                         val path = remoteNotePath(remoteEntry.noteType, remoteEntry.id, mode)
                         val raw = webDavClient.getBytes(config, path)
                         if (raw != null) {
-                            val remoteEntity = decodeNoteBytes(raw, mode, e2ePassphrase)
+                            val conflictId = newUuid()
+                            val remoteEntity = decodeNoteBytes(raw, mode, e2ePassphrase, targetNoteId = conflictId)
                             val stamp = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(remoteEntity.updatedAt))
                             val conflictCopy = remoteEntity.copy(
-                                id = newUuid(),
                                 title = "[冲突副本 · ${remoteEntry.deviceName} $stamp] ${remoteEntity.title}",
                                 isConflictCopy = true,
                                 updatedAt = now
@@ -245,7 +247,8 @@ class ThreeWaySyncEngine @Inject constructor(
     }
 
     private fun computeNoteSyncHash(note: NoteEntity): String {
-        val canonical = "${note.title}|${note.contentRaw}|${note.folderId}|${note.colorKey}|" +
+        val resolvedRaw = bodyStorage.resolveContent(note.contentRaw)
+        val canonical = "${note.title}|$resolvedRaw|${note.folderId}|${note.colorKey}|" +
             "${note.isPinned}|${note.isStarred}|${note.isArchived}|${note.isPrivate}|${note.deletedAt}"
         return RichDocConverter.sha256(canonical)
     }
@@ -259,11 +262,12 @@ class ThreeWaySyncEngine @Inject constructor(
     }
 
     private fun encodeNoteBytes(note: NoteEntity, mode: SyncMode, passphrase: String): ByteArray {
+        val resolvedRaw = bodyStorage.resolveContent(note.contentRaw)
         val payload = SyncNotePayload(
             id = note.id,
             type = note.type,
             title = note.title,
-            contentRaw = note.contentRaw,
+            contentRaw = resolvedRaw,
             folderId = note.folderId,
             colorKey = note.colorKey,
             aiModelTag = note.aiModelTag,
@@ -278,9 +282,9 @@ class ThreeWaySyncEngine @Inject constructor(
         )
         val body = if (mode == SyncMode.PLAINTEXT_READABLE) {
             val readableMd = if (note.type == NoteType.MEMO_RICH.name) {
-                RichDocConverter.toMarkdown(note.title, RichDocConverter.decode(note.contentRaw))
+                RichDocConverter.toMarkdown(note.title, RichDocConverter.decode(resolvedRaw))
             } else {
-                note.contentRaw
+                resolvedRaw
             }
             val metaJson = json.encodeToString(payload)
             buildString {
@@ -301,19 +305,27 @@ class ThreeWaySyncEngine @Inject constructor(
         return encodePayload(body, mode, passphrase)
     }
 
-    private fun decodeNoteBytes(raw: ByteArray, mode: SyncMode, passphrase: String): NoteEntity {
+    private fun decodeNoteBytes(
+        raw: ByteArray,
+        mode: SyncMode,
+        passphrase: String,
+        targetNoteId: String? = null
+    ): NoteEntity {
         val text = decodePayload(raw, mode, passphrase).toString(Charsets.UTF_8)
         val metaMatch = Regex("<!-- CREAMINI_META_JSON:([\\s\\S]+?) -->").find(text)
         val jsonStr = metaMatch?.groupValues?.get(1) ?: text
         val payload = json.decodeFromString<SyncNotePayload>(jsonStr)
+        val effectiveId = targetNoteId ?: payload.id
         val typeEnum = runCatching { NoteType.valueOf(payload.type) }.getOrDefault(NoteType.MEMO_MD)
-        val plainText = RichDocConverter.extractPlainText(typeEnum, payload.contentRaw)
+        val actualRaw = bodyStorage.resolveContent(payload.contentRaw)
+        val fullPlain = RichDocConverter.extractPlainText(typeEnum, actualRaw)
+        val prepared = bodyStorage.prepareNoteForDb(effectiveId, actualRaw, fullPlain)
         return NoteEntity(
-            id = payload.id,
+            id = effectiveId,
             type = payload.type,
             title = payload.title,
-            contentRaw = payload.contentRaw,
-            plainText = plainText,
+            contentRaw = prepared.dbContentRaw,
+            plainText = prepared.dbPlainText,
             folderId = payload.folderId,
             colorKey = payload.colorKey,
             aiModelTag = payload.aiModelTag,
@@ -322,7 +334,7 @@ class ThreeWaySyncEngine @Inject constructor(
             isStarred = payload.isStarred,
             isArchived = payload.isArchived,
             isPrivate = payload.isPrivate,
-            contentHash = RichDocConverter.sha256(payload.contentRaw),
+            contentHash = RichDocConverter.sha256(actualRaw),
             createdAt = payload.createdAt,
             updatedAt = payload.updatedAt,
             deletedAt = payload.deletedAt

@@ -22,6 +22,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.drop
@@ -93,6 +94,8 @@ class SearchViewModel @Inject constructor(
             availableAiModels = meta.aiModels,
             isSearching = meta.busy
         )
+    }.catch {
+        emit(SearchUiState())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SearchUiState())
 
     init {
@@ -109,6 +112,7 @@ class SearchViewModel @Inject constructor(
                 .combine(noteRepo.observeTags()) { _, _ -> Unit }
                 .drop(1)
                 .debounce(150L)
+                .catch { /* ignore transient DB errors */ }
                 .collect {
                     if (filterFlow.value.query.isNotBlank()) {
                         triggerSearch(debounceMs = 0L, showBusy = false, saveHistory = false)

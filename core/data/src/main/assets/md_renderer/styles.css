@@ -36,6 +36,7 @@
   --md-h5-color: #9C6B30;
   --md-h6-color: #7B6F63;
   --code-font-scale: 1;
+  --reader-zoom: 1;
   --font-size: 16px;
   --line-height: 1.65;
   --font-family: -apple-system, BlinkMacSystemFont, "Noto Sans CJK SC", "PingFang SC", sans-serif;
@@ -62,6 +63,7 @@ html, body {
   padding: 16px 18px 88px 18px;
   max-width: 860px;
   margin: 0 auto;
+  font-size: calc(var(--font-size) * var(--reader-zoom, 1));
   user-select: text;
   -webkit-user-select: text;
 }
@@ -492,6 +494,40 @@ body.dark-theme .code-card {
   opacity: 1;
 }
 
+/* Floating reader-body zoom reset pill */
+.reader-zoom-reset-btn {
+  position: fixed;
+  bottom: 18px;
+  right: 16px;
+  z-index: 998;
+  display: none;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--primary);
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 6px 12px;
+  border-radius: 999px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.14);
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.reader-zoom-reset-btn.visible {
+  display: inline-flex;
+}
+
+.reader-zoom-reset-btn:active {
+  background: var(--primary-container);
+}
+
 /* Code wrap lines option */
 body.code-wrap-lines .code-card pre,
 .code-card pre.code-wrap {
@@ -787,6 +823,52 @@ img {
   height: auto;
 }
 
+.md-zoomable-img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: 12px;
+  cursor: zoom-in;
+  margin: 0.75em auto;
+  border: 1px solid var(--border);
+  background: var(--surface-variant);
+  transition: opacity 0.16s ease;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.md-zoomable-img:active {
+  opacity: 0.86;
+}
+
+.md-zoomable-img.md-img-error {
+  min-height: 44px;
+  min-width: 120px;
+  padding: 10px 14px;
+  border-style: dashed;
+  border-color: var(--border);
+  background: var(--surface-variant);
+  color: var(--text-muted);
+  font-size: 0.82em;
+  text-align: center;
+}
+
+.md-img-error-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin: 4px auto 10px;
+  padding: 6px 12px;
+  border-radius: 10px;
+  border: 1px dashed var(--border);
+  background: var(--surface-variant);
+  color: var(--text-muted);
+  font-size: 0.8em;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
 /* Highlights & in-page search */
 mark.ai-hl {
   border-radius: 4px;
@@ -857,6 +939,7 @@ mark.find-current {
   .code-copy-btn,
   .code-zoom-btn,
   .code-zoom-toast,
+  .reader-zoom-reset-btn,
   .fold-toggle {
     display: none !important;
   }

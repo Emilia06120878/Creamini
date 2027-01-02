@@ -7,6 +7,7 @@ import android.content.Context
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
@@ -29,6 +30,17 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
+
+private const val MAX_LARGE_IMAGE_URI_CHARS = 24 * 1024 * 1024
+
+data class AiMarkdownImagePayload(
+    val index: Int,
+    val totalCount: Int,
+    val src: String,
+    val alt: String
+)
 
 @Serializable
 data class TocHeading(
@@ -79,6 +91,18 @@ class MarkdownWebController {
     fun scrollToAnnotation(annId: String) {
         webView?.evaluateJavascript("window.CreaminiRenderer.scrollToAnnotation(${JSONObject.quote(annId)});", null)
     }
+
+    fun requestImageAtIndex(index: Int) {
+        webView?.evaluateJavascript("window.CreaminiRenderer.requestImageAtIndex($index);", null)
+    }
+
+    fun setReaderZoom(scale: Float) {
+        webView?.evaluateJavascript("window.CreaminiRenderer.setReaderZoom($scale);", null)
+    }
+
+    fun resetReaderZoom() {
+        webView?.evaluateJavascript("window.CreaminiRenderer.resetReaderZoom();", null)
+    }
 }
 
 private fun buildRenderOptionsJson(settings: MarkdownRenderSettings, isEnglish: Boolean): String {
@@ -114,7 +138,8 @@ fun OfflineMarkdownReaderWebView(
     onSelectionChanged: (TextSelectionPayload?) -> Unit,
     onAnnotationClicked: (String) -> Unit,
     onMermaidZoom: (String) -> Unit,
-    onCodeFontScaleChanged: (Float) -> Unit = {}
+    onCodeFontScaleChanged: (Float) -> Unit = {},
+    onImageClicked: (AiMarkdownImagePayload) -> Unit = {}
 ) {
     val context = LocalContext.current
     val json = remember { Json { ignoreUnknownKeys = true; encodeDefaults = true } }
@@ -130,6 +155,7 @@ fun OfflineMarkdownReaderWebView(
     val latestAnnClick by rememberUpdatedState(onAnnotationClicked)
     val latestMermaid by rememberUpdatedState(onMermaidZoom)
     val latestCodeFontScaleChanged by rememberUpdatedState(onCodeFontScaleChanged)
+    val latestImageClicked by rememberUpdatedState(onImageClicked)
     val latestIsEnglish by rememberUpdatedState(isEnglish)
     val latestAnnotations by rememberUpdatedState(annotations)
     val latestThemeCssVars by rememberUpdatedState(themeCssVars)
@@ -138,8 +164,12 @@ fun OfflineMarkdownReaderWebView(
     val assetLoader = remember(context) {
         WebViewAssetLoader.Builder()
             .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(context))
+            .addPathHandler("/files/", WebViewAssetLoader.InternalStoragePathHandler(context, context.filesDir))
             .build()
     }
+
+    val pendingMarkdownRef = remember { AtomicReference("") }
+    val largeImageBuffers = remember { ConcurrentHashMap<String, StringBuilder>() }
 
     val webView = remember(context) {
         WebView(context).apply {
@@ -147,13 +177,29 @@ fun OfflineMarkdownReaderWebView(
                 javaScriptEnabled = true
                 domStorageEnabled = false
                 allowFileAccess = false
-                allowContentAccess = false
-                blockNetworkLoads = true
+                allowContentAccess = true
+                blockNetworkLoads = false
+                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 builtInZoomControls = false
                 displayZoomControls = false
             }
             addJavascriptInterface(
                 object {
+                    @JavascriptInterface
+                    fun getPendingMarkdownLength(): Int = pendingMarkdownRef.get().length
+
+                    @JavascriptInterface
+                    fun getPendingMarkdownSlice(start: Int, length: Int): String {
+                        val text = pendingMarkdownRef.get()
+                        if (text.isEmpty() || length <= 0) return ""
+                        val safeStart = start.coerceIn(0, text.length)
+                        val safeEnd = (safeStart.toLong() + length.toLong())
+                            .coerceAtMost(text.length.toLong())
+                            .toInt()
+                        if (safeStart >= safeEnd) return ""
+                        return text.substring(safeStart, safeEnd)
+                    }
+
                     @JavascriptInterface
                     fun copyCode(code: String) {
                         post {
@@ -208,12 +254,75 @@ fun OfflineMarkdownReaderWebView(
                     fun onCodeFontScaleChanged(scale: Float) {
                         post { latestCodeFontScaleChanged(scale) }
                     }
+
+                    @JavascriptInterface
+                    fun onImageClicked(index: Int, totalCount: Int, alt: String, src: String) {
+                        if (src.isBlank()) return
+                        post {
+                            latestImageClicked(
+                                AiMarkdownImagePayload(
+                                    index = index.coerceAtLeast(0),
+                                    totalCount = totalCount.coerceAtLeast(1),
+                                    src = src,
+                                    alt = alt
+                                )
+                            )
+                        }
+                    }
+
+                    @JavascriptInterface
+                    fun beginLargeImage(token: String) {
+                        if (token.isBlank()) return
+                        largeImageBuffers[token] = StringBuilder(262_144)
+                    }
+
+                    @JavascriptInterface
+                    fun appendLargeImageChunk(token: String, slice: String) {
+                        val sb = largeImageBuffers[token] ?: return
+                        if (sb.length + slice.length <= MAX_LARGE_IMAGE_URI_CHARS) {
+                            sb.append(slice)
+                        }
+                    }
+
+                    @JavascriptInterface
+                    fun finishLargeImage(token: String, index: Int, totalCount: Int, alt: String) {
+                        val sb = largeImageBuffers.remove(token) ?: return
+                        val src = sb.toString()
+                        if (src.isBlank()) return
+                        post {
+                            latestImageClicked(
+                                AiMarkdownImagePayload(
+                                    index = index.coerceAtLeast(0),
+                                    totalCount = totalCount.coerceAtLeast(1),
+                                    src = src,
+                                    alt = alt
+                                )
+                            )
+                        }
+                    }
                 },
                 "AndroidBridge"
             )
             webViewClient = object : WebViewClient() {
                 override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-                    return assetLoader.shouldInterceptRequest(request.url)
+                    val uri = request.url
+                    if (uri.host == "appassets.androidplatform.net") {
+                        return assetLoader.shouldInterceptRequest(uri)
+                    }
+                    return null
+                }
+
+                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                    val uri = request.url ?: return false
+                    if (uri.host == "appassets.androidplatform.net") {
+                        return false
+                    }
+                    val scheme = uri.scheme?.lowercase().orEmpty()
+                    return scheme == "http" ||
+                        scheme == "https" ||
+                        scheme == "mailto" ||
+                        scheme == "tel" ||
+                        scheme == "intent"
                 }
 
                 override fun onPageFinished(view: WebView, url: String) {
@@ -228,6 +337,8 @@ fun OfflineMarkdownReaderWebView(
         controller.webView = webView
         onDispose {
             controller.webView = null
+            pendingMarkdownRef.set("")
+            largeImageBuffers.clear()
             webView.destroy()
         }
     }
@@ -260,16 +371,22 @@ fun OfflineMarkdownReaderWebView(
 
     LaunchedEffect(pageLoaded, markdown, renderRelevantSettings, isEnglish) {
         if (!pageLoaded) return@LaunchedEffect
+        pendingMarkdownRef.set(markdown)
         val optionsJson = buildRenderOptionsJson(latestMarkdownSettings, isEnglish)
         val varsJson = JSONObject(latestThemeCssVars).toString()
-        val mdQuoted = JSONObject.quote(markdown)
         val currentAnns = latestAnnotations
         val annJsonQuoted = JSONObject.quote(json.encodeToString(currentAnns))
         val targetProgress = if (hasRenderedOnce) currentScrollProgress else initialScrollProgress
+        val renderCall = if (markdown.length > 48_000) {
+            "window.CreaminiRenderer.renderFromBridge($annJsonQuoted, $targetProgress);"
+        } else {
+            val mdQuoted = JSONObject.quote(markdown)
+            "window.CreaminiRenderer.render($mdQuoted, $annJsonQuoted, $targetProgress);"
+        }
         webView.evaluateJavascript(
             "window.CreaminiRenderer.applyOptions($optionsJson);" +
                 "window.CreaminiRenderer.applyTheme($varsJson);" +
-                "window.CreaminiRenderer.render($mdQuoted, $annJsonQuoted, $targetProgress);",
+                renderCall,
             null
         )
         lastSyncedAnnotations = currentAnns

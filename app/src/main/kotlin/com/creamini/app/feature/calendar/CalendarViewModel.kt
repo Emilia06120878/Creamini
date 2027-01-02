@@ -124,7 +124,7 @@ class CalendarViewModel @Inject constructor(
         }
 
         val sortedOccurrencesByDate = occurrencesByDate.mapValues { (_, list) ->
-            list.sortedBy { it.startMillis }
+            sortDayEventsForDetail(list)
         }
 
         for (todo in todos) {
@@ -169,7 +169,7 @@ class CalendarViewModel @Inject constructor(
             eventsByDate = sortedOccurrencesByDate,
             precomputedStartDate = rangeStartDate,
             precomputedEndDate = rangeEndDate,
-            selectedDayEvents = dayOccurrences.sortedBy { it.startMillis },
+            selectedDayEvents = sortDayEventsForDetail(dayOccurrences),
             selectedDayTodos = dayTodos,
             selectedDayNotes = dayNotes,
             allEvents = events,
@@ -188,6 +188,8 @@ class CalendarViewModel @Inject constructor(
         selectedDate.value = date
         visibleMonth.value = YearMonth.from(date)
     }
+
+    fun shiftDay(deltaDays: Long) = selectDate(selectedDate.value.plusDays(deltaDays))
 
     fun jumpToToday() = selectDate(LocalDate.now())
 

@@ -34,7 +34,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -136,18 +135,17 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.zIndex
 import com.creamini.app.export.NoteExporter
+import com.creamini.core.data.db.NoteBodyStorage
 import com.creamini.core.designsystem.components.AiModelBadge
 import com.creamini.core.designsystem.components.CreaminiCard
 import com.creamini.core.designsystem.components.CreaminiConfirmDialog
@@ -720,7 +718,9 @@ fun AiChatListScreen(
             onCreateFromClipboard = {
                 showImportSheet = false
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                val clipText = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                val clipText = runCatching {
+                    cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                }.getOrDefault("")
                 if (clipText.isBlank()) {
                     Toast.makeText(
                         context,
@@ -730,7 +730,9 @@ fun AiChatListScreen(
                 } else {
                     scope.launch {
                         val created = viewModel.createFromClipboard(clipText)
-                        onOpenChat(created.id)
+                        if (created != null) {
+                            onOpenChat(created.id)
+                        }
                     }
                 }
             },
@@ -976,7 +978,10 @@ private fun AiChatArchiveCard(
     val activeHl = extColors.activeHighlight
     var menuExpanded by remember { mutableStateOf(false) }
     val charCount = remember(chat.plainText, chat.contentRaw, s.isEn) {
-        formatCharCount(chat.plainText.ifBlank { chat.contentRaw }.length, s.isEn)
+        formatCharCount(
+            NoteBodyStorage.estimatePlainCharCount(chat.contentRaw, chat.plainText),
+            s.isEn
+        )
     }
     val progress = chat.readProgress.coerceIn(0f, 1f)
     val progressPercent = (progress * 100f).roundToInt()
@@ -1309,6 +1314,7 @@ fun AiChatReaderScreen(
     var showAnnotationsSheet by remember(noteId) { mutableStateOf(false) }
     var focusedAnnotationId by remember(noteId) { mutableStateOf<String?>(null) }
     var zoomedMermaidSvg by remember(noteId) { mutableStateOf<String?>(null) }
+    var viewingImage by remember(noteId) { mutableStateOf<AiMarkdownImagePayload?>(null) }
 
     // Comment & annotation dialogs
     var pendingCommentSelection by remember { mutableStateOf<TextSelectionPayload?>(null) }
@@ -1331,10 +1337,11 @@ fun AiChatReaderScreen(
     var showLinksDialog by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
 
-    // Source Edit Mode state
+    // Source Edit Mode state (unified continuous editor with automatic inline Base64 folding)
     var editTitle by remember(noteId) { mutableStateOf("") }
-    var editContent by remember(noteId) { mutableStateOf(TextFieldValue("")) }
-    var editSynced by remember(noteId) { mutableStateOf(false) }
+    var sourceFontSizeSp by remember(noteId) { mutableFloatStateOf(14f) }
+    var sourceEditorFlushCallback by remember(noteId) { mutableStateOf<(() -> Unit)?>(null) }
+    var editModeLightboxImages by remember(noteId) { mutableStateOf<List<FoldedInlineAsset>>(emptyList()) }
 
     // Capture initial progress once when the note first loads
     var capturedInitialProgress by remember(noteId) { mutableStateOf<Float?>(null) }
@@ -1342,11 +1349,6 @@ fun AiChatReaderScreen(
         val current = note ?: return@LaunchedEffect
         if (capturedInitialProgress == null) {
             capturedInitialProgress = current.readProgress
-        }
-        if (!editSynced) {
-            editTitle = current.title
-            editContent = TextFieldValue(current.contentRaw)
-            editSynced = true
         }
     }
 
@@ -1359,30 +1361,8 @@ fun AiChatReaderScreen(
     }
 
     fun flushEditsIfNeeded() {
-        val current = note ?: return
         if (!isEditMode) return
-        if (editTitle != current.title || editContent.text != current.contentRaw) {
-            viewModel.saveAiChat(
-                current.copy(
-                    title = editTitle.trim().ifBlank { current.title },
-                    contentRaw = editContent.text
-                )
-            )
-        }
-    }
-
-    // Debounced auto-save while editing raw Markdown
-    LaunchedEffect(isEditMode, editTitle, editContent.text) {
-        if (!isEditMode) return@LaunchedEffect
-        val current = note ?: return@LaunchedEffect
-        if (editTitle == current.title && editContent.text == current.contentRaw) return@LaunchedEffect
-        delay(650L)
-        viewModel.saveAiChat(
-            current.copy(
-                title = editTitle.trim().ifBlank { current.title },
-                contentRaw = editContent.text
-            )
-        )
+        sourceEditorFlushCallback?.invoke()
     }
 
     val latestFlush by rememberUpdatedState { flushEditsIfNeeded() }
@@ -1490,9 +1470,10 @@ fun AiChatReaderScreen(
                             if (isEditMode) {
                                 flushEditsIfNeeded()
                                 isEditMode = false
+                                sourceEditorFlushCallback = null
+                                editModeLightboxImages = emptyList()
                             } else {
                                 editTitle = currentNote.title
-                                editContent = TextFieldValue(currentNote.contentRaw)
                                 dismissSelectionImmediately()
                                 if (showSearchBar) {
                                     webController.clearFind()
@@ -1852,6 +1833,10 @@ fun AiChatReaderScreen(
                         },
                         onCodeFontScaleChanged = { scale ->
                             viewModel.updateCodeFontScale(scale)
+                        },
+                        onImageClicked = { payload ->
+                            editModeLightboxImages = emptyList()
+                            viewingImage = payload
                         }
                     )
 
@@ -1924,45 +1909,41 @@ fun AiChatReaderScreen(
                         }
                     }
                 } else {
-                    // Markdown Source Edit Mode
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .imePadding()
-                    ) {
-                        OutlinedTextField(
-                            value = editTitle,
-                            onValueChange = { editTitle = it },
-                            label = { Text(s.tr("标题", "Title")) },
-                            singleLine = true,
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 8.dp)
-                        )
-                        OutlinedTextField(
-                            value = editContent,
-                            onValueChange = { editContent = it },
-                            label = { Text(s.tr("Markdown 源码（自动保存）", "Markdown Source (auto-saved)")) },
-                            textStyle = TextStyle(
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 14.sp,
-                                lineHeight = 22.sp,
-                                color = MaterialTheme.colorScheme.onSurface
-                            ),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp)
-                        )
-                        Spacer(Modifier.height(6.dp))
-                        MarkdownQuickSymbolBar(
-                            onInsert = { token ->
-                                editContent = insertMarkdownToken(editContent, token, isEnglish)
-                            }
-                        )
-                    }
+                    // Unified Continuous Markdown Source Editor with automatic inline Base64 folding
+                    val latestCurrentNote by rememberUpdatedState(currentNote)
+                    AiMarkdownSourceEditor(
+                        noteId = currentNote.id,
+                        title = editTitle,
+                        onTitleChange = { editTitle = it },
+                        rawMarkdown = currentNote.contentRaw,
+                        isEnglish = isEnglish,
+                        sourceFontSizeSp = sourceFontSizeSp,
+                        onSourceFontSizeChange = { sourceFontSizeSp = it },
+                        onPreviewFoldedImages = { imageAssets, initialIdx ->
+                            val target = imageAssets.getOrNull(initialIdx) ?: return@AiMarkdownSourceEditor
+                            editModeLightboxImages = imageAssets
+                            viewingImage = AiMarkdownImagePayload(
+                                index = initialIdx,
+                                totalCount = imageAssets.size,
+                                src = target.originalDataUri,
+                                alt = target.altHint.ifBlank {
+                                    if (isEnglish) "Image ${target.index} (${target.token})"
+                                    else "图 ${target.index}（${target.token}）"
+                                }
+                            )
+                        },
+                        onSave = { updatedTitle, fullMarkdown ->
+                            val active = latestCurrentNote
+                            viewModel.saveAiChat(
+                                active.copy(
+                                    title = updatedTitle.trim().ifBlank { active.title },
+                                    contentRaw = fullMarkdown
+                                )
+                            )
+                        },
+                        registerFlushCallback = { callback -> sourceEditorFlushCallback = callback },
+                        modifier = Modifier.fillMaxSize()
+                    )
                 }
             }
         }
@@ -2516,6 +2497,36 @@ fun AiChatReaderScreen(
             onDismiss = { zoomedMermaidSvg = null }
         )
     }
+
+    // Fullscreen Pinch-to-Zoom Image Lightbox Dialog (works for both Reader images and Edit-Mode folded images)
+    val activeImage = viewingImage
+    if (activeImage != null) {
+        AiImageLightboxDialog(
+            image = activeImage,
+            onNavigateToIndex = { targetIdx ->
+                if (editModeLightboxImages.isNotEmpty()) {
+                    val target = editModeLightboxImages.getOrNull(targetIdx)
+                    if (target != null) {
+                        viewingImage = AiMarkdownImagePayload(
+                            index = targetIdx,
+                            totalCount = editModeLightboxImages.size,
+                            src = target.originalDataUri,
+                            alt = target.altHint.ifBlank {
+                                if (isEnglish) "Image ${target.index} (${target.token})"
+                                else "图 ${target.index}（${target.token}）"
+                            }
+                        )
+                    }
+                } else {
+                    webController.requestImageAtIndex(targetIdx)
+                }
+            },
+            onDismiss = {
+                viewingImage = null
+                editModeLightboxImages = emptyList()
+            }
+        )
+    }
 }
 
 @Composable
@@ -2625,7 +2636,7 @@ private fun SelectionActionChip(
 }
 
 @Composable
-private fun MarkdownQuickSymbolBar(
+internal fun MarkdownQuickSymbolBar(
     onInsert: (String) -> Unit
 ) {
     val symbols = listOf(
@@ -2666,13 +2677,12 @@ private fun MarkdownQuickSymbolBar(
     }
 }
 
-private fun insertMarkdownToken(current: TextFieldValue, token: String, isEn: Boolean): TextFieldValue {
-    val text = current.text
-    val start = current.selection.min.coerceIn(0, text.length)
-    val end = current.selection.max.coerceIn(0, text.length)
-    val selected = text.substring(start, end)
-
-    val (inserted, cursorOffset) = when (token) {
+internal fun buildMarkdownTokenInsertion(
+    selected: String,
+    token: String,
+    isEn: Boolean
+): Pair<String, Int> {
+    return when (token) {
         "**bold**" -> {
             val inner = selected.ifEmpty { if (isEn) "bold text" else "粗体文本" }
             "**$inner**" to (2 + inner.length)
@@ -2698,6 +2708,14 @@ private fun insertMarkdownToken(current: TextFieldValue, token: String, isEn: Bo
             token to token.length
         }
     }
+}
+
+internal fun insertMarkdownToken(current: TextFieldValue, token: String, isEn: Boolean): TextFieldValue {
+    val text = current.text
+    val start = current.selection.min.coerceIn(0, text.length)
+    val end = current.selection.max.coerceIn(0, text.length)
+    val selected = text.substring(start, end)
+    val (inserted, cursorOffset) = buildMarkdownTokenInsertion(selected, token, isEn)
 
     val newText = text.substring(0, start) + inserted + text.substring(end)
     val newCursor = (start + cursorOffset).coerceIn(0, newText.length)

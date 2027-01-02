@@ -118,8 +118,10 @@ import androidx.navigation.compose.rememberNavController
 import com.creamini.app.feature.aichat.AiChatListScreen
 import com.creamini.app.feature.aichat.AiChatReaderScreen
 import com.creamini.app.feature.aichat.AiChatViewModel
+import com.creamini.app.feature.calendar.CalendarDayDetailScreen
 import com.creamini.app.feature.calendar.CalendarScreen
 import com.creamini.app.feature.calendar.CalendarViewModel
+import com.creamini.app.feature.calendar.parseCalendarEpochDay
 import com.creamini.app.feature.memo.ArchiveScreen
 import com.creamini.app.feature.memo.MemoEditorScreen
 import com.creamini.app.feature.memo.MemoListScreen
@@ -148,6 +150,7 @@ import com.creamini.core.model.AppPreferences
 import com.creamini.core.model.LaunchTab
 import com.creamini.core.model.LinkItemType
 import com.creamini.core.model.NoteType
+import java.time.LocalDate
 import java.time.LocalTime
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -160,6 +163,7 @@ private object ShellRoutes {
 
     const val MEMO_EDITOR_PATTERN = "memo_editor/{noteId}"
     const val AI_READER_PATTERN = "ai_reader/{noteId}"
+    const val CALENDAR_DAY_PATTERN = "calendar_day/{epochDay}"
 
     const val SEARCH = "search"
     const val SETTINGS = "settings"
@@ -171,6 +175,7 @@ private object ShellRoutes {
 
     fun memoEditor(noteId: String) = "memo_editor/$noteId"
     fun aiReader(noteId: String) = "ai_reader/$noteId"
+    fun calendarDay(date: LocalDate) = "calendar_day/${date.toEpochDay()}"
 }
 
 private val TOP_TABS = listOf(LaunchTab.MEMO, LaunchTab.AI_CHAT, LaunchTab.TODO, LaunchTab.CALENDAR)
@@ -526,11 +531,34 @@ fun CreaminiAppShell(
                     composable(ShellRoutes.TAB_CALENDAR) {
                         CalendarScreen(
                             viewModel = calendarViewModel,
+                            onOpenDayDetail = { date ->
+                                calendarViewModel.selectDate(date)
+                                navController.navigate(ShellRoutes.calendarDay(date)) {
+                                    launchSingleTop = true
+                                }
+                            },
                             onOpenMemo = { id, isAiChat -> openNote(id, isAiChat) },
                             onOpenTodoTab = { switchTab(LaunchTab.TODO) },
                             triggerNewEvent = calendarNewEventTrigger,
                             onConsumedNewEvent = { calendarNewEventTrigger = false },
                             modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    composable(ShellRoutes.CALENDAR_DAY_PATTERN) { entry ->
+                        val rawEpochDay = entry.arguments?.getString("epochDay")
+                        val initialDate = remember(rawEpochDay) { parseCalendarEpochDay(rawEpochDay) }
+                        var appliedInitialDate by rememberSaveable(rawEpochDay) { mutableStateOf(false) }
+                        LaunchedEffect(rawEpochDay) {
+                            if (!appliedInitialDate) {
+                                calendarViewModel.selectDate(initialDate)
+                                appliedInitialDate = true
+                            }
+                        }
+                        CalendarDayDetailScreen(
+                            viewModel = calendarViewModel,
+                            onBack = { navController.popBackStack() },
+                            onOpenMemo = { id, isAiChat -> openNote(id, isAiChat) },
+                            onOpenTodoTab = { switchTab(LaunchTab.TODO) }
                         )
                     }
                     composable(ShellRoutes.MEMO_EDITOR_PATTERN) { entry ->

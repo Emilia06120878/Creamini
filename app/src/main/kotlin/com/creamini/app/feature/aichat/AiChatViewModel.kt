@@ -25,15 +25,19 @@ import com.creamini.core.model.TodoItem
 import com.creamini.core.model.newUuid
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.util.Locale
 import javax.inject.Inject
 
@@ -103,6 +107,8 @@ class AiChatViewModel @Inject constructor(
             duplicatePrompt = dup,
             importStatusMessage = msg
         )
+    }.catch {
+        emit(AiChatListUiState())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AiChatListUiState())
 
     private suspend fun isEnglish(): Boolean {
@@ -160,154 +166,267 @@ class AiChatViewModel @Inject constructor(
         viewModelScope.launch {
             var imported = 0
             var skippedDup = 0
+            var tooLarge = 0
+            var failed = 0
             for (uri in uris) {
-                val res = importSingleUriInternal(uri, askOnDuplicate = uris.size == 1)
-                when (res) {
+                when (importSingleUriInternal(uri, askOnDuplicate = uris.size == 1)) {
                     ImportOutcome.IMPORTED -> imported++
                     ImportOutcome.DUPLICATE_SKIPPED -> skippedDup++
+                    ImportOutcome.TOO_LARGE -> tooLarge++
                     ImportOutcome.AWAITING_CONFIRM -> return@launch
-                    ImportOutcome.FAILED -> Unit
+                    ImportOutcome.FAILED -> failed++
                 }
             }
-            importStatusMessage.value = tr(
-                zh = "导入完成：成功 $imported 篇" + if (skippedDup > 0) "，跳过重复 $skippedDup 篇" else "",
-                en = "Import complete: $imported imported" + if (skippedDup > 0) ", $skippedDup duplicates skipped" else ""
-            )
+            importStatusMessage.value = when {
+                uris.size == 1 && tooLarge == 1 -> tr(
+                    zh = "文件过大（超过 25 MB），建议拆分后导入",
+                    en = "File is too large (over 25 MB). Please split it before importing."
+                )
+                uris.size == 1 && failed == 1 -> tr(
+                    zh = "导入失败：无法读取文件或内容为空",
+                    en = "Import failed: unable to read file or file is empty"
+                )
+                else -> {
+                    val zhParts = buildList {
+                        add("成功 $imported 篇")
+                        if (skippedDup > 0) add("跳过重复 $skippedDup 篇")
+                        if (tooLarge > 0) add("超过 25 MB 跳过 $tooLarge 篇")
+                        if (failed > 0) add("失败 $failed 篇")
+                    }
+                    val enParts = buildList {
+                        add("$imported imported")
+                        if (skippedDup > 0) add("$skippedDup duplicates skipped")
+                        if (tooLarge > 0) add("$tooLarge skipped (>25 MB)")
+                        if (failed > 0) add("$failed failed")
+                    }
+                    tr(
+                        zh = "导入完成：${zhParts.joinToString("，")}",
+                        en = "Import complete: ${enParts.joinToString(", ")}"
+                    )
+                }
+            }
         }
     }
 
     fun importFolderTree(treeUri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
-            val mdUris = mutableListOf<Uri>()
-            val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
-            collectMarkdownFromTree(treeUri, rootDocId, mdUris)
-            var imported = 0
-            var dupCount = 0
-            for (u in mdUris) {
-                when (importSingleUriInternal(u, askOnDuplicate = false)) {
-                    ImportOutcome.IMPORTED -> imported++
-                    ImportOutcome.DUPLICATE_SKIPPED -> dupCount++
-                    else -> Unit
+            runCatching {
+                val mdUris = mutableListOf<Uri>()
+                val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+                collectMarkdownFromTree(treeUri, rootDocId, mdUris)
+                var imported = 0
+                var dupCount = 0
+                var tooLargeCount = 0
+                var failedCount = 0
+                for (u in mdUris) {
+                    when (importSingleUriInternal(u, askOnDuplicate = false)) {
+                        ImportOutcome.IMPORTED -> imported++
+                        ImportOutcome.DUPLICATE_SKIPPED -> dupCount++
+                        ImportOutcome.TOO_LARGE -> tooLargeCount++
+                        ImportOutcome.FAILED -> failedCount++
+                        ImportOutcome.AWAITING_CONFIRM -> Unit
+                    }
                 }
+                val zhExtra = buildList {
+                    if (dupCount > 0) add("跳过重复 $dupCount 篇")
+                    if (tooLargeCount > 0) add("超 25 MB 跳过 $tooLargeCount 篇")
+                    if (failedCount > 0) add("失败 $failedCount 篇")
+                }
+                val enExtra = buildList {
+                    if (dupCount > 0) add("$dupCount duplicates skipped")
+                    if (tooLargeCount > 0) add("$tooLargeCount >25 MB skipped")
+                    if (failedCount > 0) add("$failedCount failed")
+                }
+                importStatusMessage.value = tr(
+                    zh = "文件夹扫描完成：导入 $imported 篇 .md" + if (zhExtra.isNotEmpty()) "（${zhExtra.joinToString("，")}）" else "",
+                    en = "Folder scan complete: $imported .md imported" + if (enExtra.isNotEmpty()) " (${enExtra.joinToString(", ")})" else ""
+                )
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                importStatusMessage.value = tr(
+                    zh = "文件夹导入失败：${err.localizedMessage ?: "无法访问所选目录"}",
+                    en = "Folder import failed: ${err.localizedMessage ?: "Unable to read folder"}"
+                )
             }
-            importStatusMessage.value = tr(
-                zh = "文件夹扫描完成：导入 $imported 篇 .md" + if (dupCount > 0) "（跳过重复 $dupCount 篇）" else "",
-                en = "Folder scan complete: $imported .md imported" + if (dupCount > 0) " ($dupCount duplicates skipped)" else ""
-            )
         }
     }
 
     private fun collectMarkdownFromTree(treeUri: Uri, parentDocId: String, out: MutableList<Uri>) {
-        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
-        val projection = arrayOf(
-            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-            DocumentsContract.Document.COLUMN_MIME_TYPE
-        )
-        context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
-            while (cursor.moveToNext()) {
-                val docId = cursor.getString(0) ?: continue
-                val name = cursor.getString(1) ?: ""
-                val mime = cursor.getString(2) ?: ""
-                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
-                    collectMarkdownFromTree(treeUri, docId, out)
-                } else if (name.endsWith(".md", ignoreCase = true) || name.endsWith(".markdown", ignoreCase = true)) {
-                    out.add(DocumentsContract.buildDocumentUriUsingTree(treeUri, docId))
+        runCatching {
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+            val projection = arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE
+            )
+            context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    val docId = cursor.getString(0) ?: continue
+                    val name = cursor.getString(1) ?: ""
+                    val mime = cursor.getString(2) ?: ""
+                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        collectMarkdownFromTree(treeUri, docId, out)
+                    } else if (name.endsWith(".md", ignoreCase = true) || name.endsWith(".markdown", ignoreCase = true)) {
+                        out.add(DocumentsContract.buildDocumentUriUsingTree(treeUri, docId))
+                    }
                 }
             }
         }
     }
 
-    private enum class ImportOutcome { IMPORTED, DUPLICATE_SKIPPED, AWAITING_CONFIRM, FAILED }
+    private enum class ImportOutcome { IMPORTED, DUPLICATE_SKIPPED, TOO_LARGE, AWAITING_CONFIRM, FAILED }
+
+    private sealed interface LimitedReadResult {
+        data class Success(val bytes: ByteArray) : LimitedReadResult
+        data object TooLarge : LimitedReadResult
+    }
+
+    private fun readBytesLimited(input: InputStream, maxBytes: Int = MAX_IMPORT_BYTES): LimitedReadResult {
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(16 * 1024)
+        var total = 0
+        while (true) {
+            val read = input.read(buffer)
+            if (read <= 0) break
+            total += read
+            if (total > maxBytes) return LimitedReadResult.TooLarge
+            out.write(buffer, 0, read)
+        }
+        return LimitedReadResult.Success(out.toByteArray())
+    }
 
     private suspend fun importSingleUriInternal(uri: Uri, askOnDuplicate: Boolean): ImportOutcome =
         withContext(Dispatchers.IO) {
-            val bytes = runCatching {
-                context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            }.getOrNull() ?: return@withContext ImportOutcome.FAILED
+            runCatching {
+                val readResult = context.contentResolver.openInputStream(uri)?.use { stream ->
+                    readBytesLimited(stream, MAX_IMPORT_BYTES)
+                } ?: return@runCatching ImportOutcome.FAILED
 
-            val fileName = resolveFileName(uri)
-            val content = MarkdownImportUtils.decodeTextBytes(bytes)
-            val title = MarkdownImportUtils.extractTitle(content, fileName)
-            val model = MarkdownImportUtils.detectAiModel(content, fileName)
-            val existing = noteRepo.findDuplicateByHash(content, NoteType.AI_CHAT)
-
-            if (existing != null) {
-                if (askOnDuplicate) {
-                    duplicatePrompt.value = DuplicateImportPrompt(fileName, existing, title, content, model)
-                    return@withContext ImportOutcome.AWAITING_CONFIRM
+                val bytes = when (readResult) {
+                    is LimitedReadResult.TooLarge -> return@runCatching ImportOutcome.TOO_LARGE
+                    is LimitedReadResult.Success -> readResult.bytes
                 }
-                return@withContext ImportOutcome.DUPLICATE_SKIPPED
-            }
 
-            noteRepo.saveNote(
-                Note(
-                    id = newUuid(),
-                    type = NoteType.AI_CHAT,
-                    title = title,
-                    contentRaw = content,
-                    folderId = selectedFolderId.value,
-                    aiModelTag = model
+                val fileName = resolveFileName(uri)
+                val content = MarkdownImportUtils.decodeTextBytes(bytes)
+                if (content.isBlank()) return@runCatching ImportOutcome.FAILED
+
+                val title = MarkdownImportUtils.extractTitle(content, fileName)
+                val model = MarkdownImportUtils.detectAiModel(content, fileName)
+                val existing = noteRepo.findDuplicateByHash(content, NoteType.AI_CHAT)
+
+                if (existing != null) {
+                    if (askOnDuplicate) {
+                        duplicatePrompt.value = DuplicateImportPrompt(fileName, existing, title, content, model)
+                        return@runCatching ImportOutcome.AWAITING_CONFIRM
+                    }
+                    return@runCatching ImportOutcome.DUPLICATE_SKIPPED
+                }
+
+                noteRepo.saveNote(
+                    Note(
+                        id = newUuid(),
+                        type = NoteType.AI_CHAT,
+                        title = title,
+                        contentRaw = content,
+                        folderId = selectedFolderId.value,
+                        aiModelTag = model
+                    )
                 )
-            )
-            ImportOutcome.IMPORTED
+                ImportOutcome.IMPORTED
+            }.getOrElse { err ->
+                if (err is CancellationException) throw err
+                ImportOutcome.FAILED
+            }
         }
 
     fun resolveDuplicate(overwrite: Boolean, keepBoth: Boolean) {
         val prompt = duplicatePrompt.value ?: return
         duplicatePrompt.value = null
         viewModelScope.launch {
-            when {
-                overwrite -> {
-                    noteRepo.saveNote(
-                        prompt.existingNote.copy(
-                            title = prompt.incomingTitle,
-                            contentRaw = prompt.incomingContent,
-                            aiModelTag = prompt.incomingModel
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    when {
+                        overwrite -> {
+                            noteRepo.saveNote(
+                                prompt.existingNote.copy(
+                                    title = prompt.incomingTitle,
+                                    contentRaw = prompt.incomingContent,
+                                    aiModelTag = prompt.incomingModel
+                                )
+                            )
+                            tr(
+                                zh = "已覆盖更新：${prompt.incomingTitle}",
+                                en = "Overwritten: ${prompt.incomingTitle}"
+                            )
+                        }
+                        keepBoth -> {
+                            val copySuffix = tr(" (副本)", " (Copy)")
+                            noteRepo.saveNote(
+                                Note(
+                                    id = newUuid(),
+                                    type = NoteType.AI_CHAT,
+                                    title = "${prompt.incomingTitle}$copySuffix",
+                                    contentRaw = prompt.incomingContent,
+                                    folderId = selectedFolderId.value,
+                                    aiModelTag = prompt.incomingModel
+                                )
+                            )
+                            tr(
+                                zh = "已保留副本导入",
+                                en = "Imported as a copy"
+                            )
+                        }
+                        else -> tr(
+                            zh = "已跳过重复文件",
+                            en = "Skipped duplicate file"
                         )
-                    )
-                    importStatusMessage.value = tr(
-                        zh = "已覆盖更新：${prompt.incomingTitle}",
-                        en = "Overwritten: ${prompt.incomingTitle}"
-                    )
+                    }
                 }
-                keepBoth -> {
-                    val copySuffix = tr(" (副本)", " (Copy)")
-                    noteRepo.saveNote(
-                        Note(
-                            id = newUuid(),
-                            type = NoteType.AI_CHAT,
-                            title = "${prompt.incomingTitle}$copySuffix",
-                            contentRaw = prompt.incomingContent,
-                            folderId = selectedFolderId.value,
-                            aiModelTag = prompt.incomingModel
-                        )
-                    )
-                    importStatusMessage.value = tr(
-                        zh = "已保留副本导入",
-                        en = "Imported as a copy"
-                    )
-                }
-                else -> importStatusMessage.value = tr(
-                    zh = "已跳过重复文件",
-                    en = "Skipped duplicate file"
+            }.onSuccess { message ->
+                importStatusMessage.value = message
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                importStatusMessage.value = tr(
+                    zh = "保存导入记录失败：${err.localizedMessage ?: "未知错误"}",
+                    en = "Failed to save imported chat: ${err.localizedMessage ?: "Unknown error"}"
                 )
             }
         }
     }
 
-    suspend fun createFromClipboard(text: String): Note {
+    suspend fun createFromClipboard(text: String): Note? {
         val clean = text.trim()
-        return noteRepo.saveNote(
-            Note(
-                id = newUuid(),
-                type = NoteType.AI_CHAT,
-                title = MarkdownImportUtils.extractTitle(clean),
-                contentRaw = clean,
-                folderId = selectedFolderId.value,
-                aiModelTag = MarkdownImportUtils.detectAiModel(clean)
+        if (clean.isEmpty()) return null
+        return runCatching {
+            withContext(Dispatchers.IO) {
+                val byteLen = clean.toByteArray(Charsets.UTF_8).size
+                if (byteLen > MAX_IMPORT_BYTES) {
+                    importStatusMessage.value = tr(
+                        zh = "剪贴板内容过大（超过 25 MB），建议拆分后导入",
+                        en = "Clipboard content is too large (over 25 MB). Please split it before importing."
+                    )
+                    return@withContext null
+                }
+                noteRepo.saveNote(
+                    Note(
+                        id = newUuid(),
+                        type = NoteType.AI_CHAT,
+                        title = MarkdownImportUtils.extractTitle(clean),
+                        contentRaw = clean,
+                        folderId = selectedFolderId.value,
+                        aiModelTag = MarkdownImportUtils.detectAiModel(clean)
+                    )
+                )
+            }
+        }.getOrElse { err ->
+            if (err is CancellationException) throw err
+            importStatusMessage.value = tr(
+                zh = "剪贴板导入失败：${err.localizedMessage ?: "未知错误"}",
+                en = "Clipboard import failed: ${err.localizedMessage ?: "Unknown error"}"
             )
-        )
+            null
+        }
     }
 
     suspend fun createBlankAiChat(): Note {
@@ -473,9 +592,20 @@ class AiChatViewModel @Inject constructor(
     }
 
     private fun resolveFileName(uri: Uri): String {
-        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-            if (c.moveToFirst()) return c.getString(0) ?: "chat.md"
+        runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val name = c.getString(0)
+                    if (!name.isNullOrBlank()) return name
+                }
+            }
         }
-        return uri.lastPathSegment?.substringAfterLast('/') ?: "chat.md"
+        return runCatching {
+            uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+        }.getOrNull() ?: "chat.md"
+    }
+
+    private companion object {
+        const val MAX_IMPORT_BYTES = 25 * 1024 * 1024
     }
 }

@@ -3,9 +3,11 @@ package com.creamini.core.data
 import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import com.creamini.core.data.crash.CrashLogStore
 import com.creamini.core.data.db.CalendarEventEntity
 import com.creamini.core.data.db.ChineseTokenizer
 import com.creamini.core.data.db.CreaminiDatabase
+import com.creamini.core.data.db.NoteBodyStorage
 import com.creamini.core.data.db.NoteEntity
 import com.creamini.core.data.db.NoteTagCrossRef
 import com.creamini.core.data.db.ReminderEntity
@@ -15,11 +17,14 @@ import com.creamini.core.data.db.TodoEntity
 import com.creamini.core.data.di.DataModule
 import com.creamini.core.data.markdown.MarkdownImportUtils
 import com.creamini.core.data.markdown.RichDocConverter
+import com.creamini.core.data.media.MediaStorageManager
 import com.creamini.core.data.reminder.EventReminderCalculator
 import com.creamini.core.data.reminder.ReminderHealthStatus
 import com.creamini.core.data.reminder.ReminderScheduler
+import com.creamini.core.data.repo.NoteRepository
 import com.creamini.core.data.repo.SearchMatchEngine
 import com.creamini.core.data.repo.SearchRepository
+import com.creamini.core.data.sync.LocalBackupManager
 import com.creamini.core.data.sync.MergeDecision
 import com.creamini.core.data.sync.SyncCrypto
 import com.creamini.core.data.sync.ThreeWayMergeLogic
@@ -36,6 +41,7 @@ import com.creamini.core.model.LaunchTab
 import com.creamini.core.model.LinkItemType
 import com.creamini.core.model.LockTimeoutOption
 import com.creamini.core.model.MarkdownRenderSettings
+import com.creamini.core.model.Note
 import com.creamini.core.model.NoteLayoutMode
 import com.creamini.core.model.NoteSortOrder
 import com.creamini.core.model.NoteType
@@ -48,6 +54,7 @@ import com.creamini.core.model.SearchFilter
 import com.creamini.core.model.SyncMode
 import com.creamini.core.model.TextSpanStyle
 import com.creamini.core.model.ThemeMode
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -67,11 +74,15 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
 import java.nio.charset.Charset
 import java.security.GeneralSecurityException
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.util.zip.ZipInputStream
 
 /**
  * Unit tests for the pure-JVM logic in :core:data: FTS Chinese tokenizer, rich-document converters,
@@ -1474,22 +1485,30 @@ class CoreDataRoomSearchAndReminderTest {
 
     private lateinit var context: Context
     private lateinit var db: CreaminiDatabase
+    private lateinit var bodyStorage: NoteBodyStorage
+    private lateinit var noteRepository: NoteRepository
     private lateinit var searchRepository: SearchRepository
     private lateinit var reminderScheduler: ReminderScheduler
 
     @Before
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
+        File(context.filesDir, "note_bodies").deleteRecursively()
+        CrashLogStore.clearLastCrash(context)
         db = Room.inMemoryDatabaseBuilder(context, CreaminiDatabase::class.java)
             .allowMainThreadQueries()
             .build()
-        searchRepository = SearchRepository(db)
+        bodyStorage = NoteBodyStorage(context)
         reminderScheduler = ReminderScheduler(context)
+        noteRepository = NoteRepository(db, reminderScheduler, bodyStorage)
+        searchRepository = SearchRepository(db, bodyStorage)
     }
 
     @After
     fun tearDown() {
         db.close()
+        File(context.filesDir, "note_bodies").deleteRecursively()
+        CrashLogStore.clearLastCrash(context)
     }
 
     @Test
@@ -1706,5 +1725,368 @@ class CoreDataRoomSearchAndReminderTest {
 
         val health = reminderScheduler.checkHealth(batteryManuallyConfirmed = false)
         assertNotNull(health)
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // v0.1.4: Oversized SQLite row recovery, externalized body storage, backup round-trip, crash log
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    fun repairOversizedRowsOnOpen_recovers3_5MbRowLosslesslyAndEnablesFullEndSearch() = runBlocking {
+        val now = 1_760_000_000_000L
+        val noteId = "oversized-ai-chat-v013"
+        val uniqueEndNeedle = "CREAMINI_RECOVERY_END_NEEDLE_74291"
+
+        // Build ~1.8 MB contentRaw with ASCII, CJK, and 4-byte emoji (UTF-16 surrogate pairs)
+        val unitBlock = "## 对话轮次 🚀\n这是一段模拟超长 AI 对话记录的测试内容，包含中文、English 与代码块 `val x = 42`。\n"
+        val rawBuilder = StringBuilder(1_900_000)
+        while (rawBuilder.length < 1_760_000) {
+            rawBuilder.append(unitBlock)
+        }
+        rawBuilder.append("\n## 最终结论\n").append(uniqueEndNeedle).append(" — 收尾验证完成✨\n")
+        val hugeContentRaw = rawBuilder.toString()
+        val rawByteLen = hugeContentRaw.toByteArray(Charsets.UTF_8).size
+        assertTrue("Expected contentRaw >= 1.8 MB UTF-8, was $rawByteLen", rawByteLen >= 1_800_000)
+
+        // Build ~1.7 MB plainText so combined SQLite row is >= 3.5 MB (far above Android's 2 MB CursorWindow)
+        val hugePlainText = "plain text segment ".repeat(90_000) + uniqueEndNeedle
+        val plainByteLen = hugePlainText.toByteArray(Charsets.UTF_8).size
+        assertTrue("Expected plainText >= 1.7 MB UTF-8, was $plainByteLen", plainByteLen >= 1_700_000)
+        assertTrue("Expected combined row >= 3.5 MB, was ${rawByteLen + plainByteLen}", rawByteLen + plainByteLen >= 3_500_000)
+
+        val expectedSha256 = RichDocConverter.sha256(hugeContentRaw)
+        val sqliteDb = db.openHelper.writableDatabase
+
+        // 1. Insert the 3.5 MB broken row directly into SQLite (simulating the user's v0.1.3 database)
+        sqliteDb.execSQL(
+            """
+            INSERT INTO notes (
+                id, type, title, contentRaw, plainText, folderId, colorKey, aiModelTag,
+                readProgress, lastReadAnchor, isPinned, isStarred, isArchived, isPrivate,
+                isConflictCopy, sortOrder, contentHash, thumbnailPath, hasImage, hasAudio,
+                hasSketch, hasAttachment, createdAt, updatedAt, deletedAt
+            ) VALUES (
+                ?, ?, ?, ?, ?, NULL, 'DEFAULT', 'DeepSeek',
+                0.0, NULL, 0, 0, 0, 0,
+                0, 0, ?, NULL, 0, 0,
+                0, 0, ?, ?, NULL
+            )
+            """.trimIndent(),
+            arrayOf<Any>(
+                noteId,
+                NoteType.AI_CHAT.name,
+                "超长 AI 对话记录",
+                hugeContentRaw,
+                hugePlainText,
+                expectedSha256,
+                now,
+                now
+            )
+        )
+
+        // 2. Also insert oversized draft_recovery, search_index_meta, and ai_annotations rows
+        val hugeDraftContent = "draft-line-内容-".repeat(15_000) + "DRAFT_TAIL_99"
+        assertTrue(hugeDraftContent.toByteArray(Charsets.UTF_8).size > 200_000)
+        sqliteDb.execSQL(
+            "INSERT INTO draft_recovery (noteId, noteType, title, contentRaw, savedAt) VALUES (?, ?, ?, ?, ?)",
+            arrayOf<Any>("draft-oversized", NoteType.AI_CHAT.name, "草稿", hugeDraftContent, now)
+        )
+        sqliteDb.execSQL(
+            """
+            INSERT INTO search_index_meta (
+                itemKey, itemType, itemId, isPrivate, titleTokens, bodyTokens, titleRaw,
+                snippetSource, colorKey, aiModelTag, timestampMillis
+            ) VALUES (?, ?, ?, 0, ?, ?, ?, ?, 'DEFAULT', 'DeepSeek', ?)
+            """.trimIndent(),
+            arrayOf<Any>(
+                "AI_CHAT:$noteId",
+                LinkItemType.AI_CHAT.name,
+                noteId,
+                "超 超长 长",
+                "tok ".repeat(110_000),
+                "超长 AI 对话记录",
+                "preview",
+                now
+            )
+        )
+        sqliteDb.execSQL(
+            """
+            INSERT INTO ai_annotations (
+                id, noteId, quoteText, prefixContext, suffixContext, startOffset,
+                highlightColorKey, comment, createdAt, updatedAt
+            ) VALUES (?, ?, ?, ?, ?, 0, 'YELLOW', ?, ?, ?)
+            """.trimIndent(),
+            arrayOf<Any>(
+                "ann-oversized",
+                noteId,
+                "Q".repeat(120_000),
+                "P".repeat(5_000),
+                "S".repeat(5_000),
+                "C".repeat(120_000),
+                now,
+                now
+            )
+        )
+
+        // Run the exact RoomDatabase.Callback.onOpen recovery hook
+        NoteBodyStorage.repairOversizedRowsOnOpen(context, sqliteDb)
+
+        // Subsequent DAO reads must succeed cleanly without SQLiteBlobTooBigException
+        val allRaw = db.noteDao().getAllRaw()
+        assertEquals(1, allRaw.size)
+        val repairedEntity = allRaw.single()
+        assertTrue("Repaired contentRaw must be an external body pointer", NoteBodyStorage.isPointer(repairedEntity.contentRaw))
+        assertTrue(
+            "Repaired plainText must be bounded to <= 12000 chars",
+            repairedEntity.plainText.length <= NoteBodyStorage.MAX_SQLITE_PLAIN_TEXT_CHARS
+        )
+        val repairedRowBytes = repairedEntity.contentRaw.toByteArray(Charsets.UTF_8).size +
+            repairedEntity.plainText.toByteArray(Charsets.UTF_8).size
+        assertTrue("Repaired SQLite row must be < 250 KB, was $repairedRowBytes", repairedRowBytes < 250_000)
+
+        val activeAiChats = db.noteDao().observeActiveAiChats().first()
+        assertEquals(1, activeAiChats.size)
+        assertEquals(noteId, activeAiChats.single().id)
+
+        // Hydrated read via NoteRepository.getNote must match the original 1.8 MB content byte-for-byte
+        val hydrated = noteRepository.getNote(noteId)
+        assertNotNull(hydrated)
+        assertEquals(expectedSha256, RichDocConverter.sha256(hydrated!!.contentRaw))
+        assertEquals(hugeContentRaw, hydrated.contentRaw)
+
+        // Search must find the unique needle located near the very end (offset > 1,700,000)
+        val searchHits = searchRepository.search(SearchFilter(query = uniqueEndNeedle))
+        assertEquals(listOf(noteId), searchHits.map { it.itemId })
+        assertTrue(searchHits.single().snippet.contains(uniqueEndNeedle))
+
+        // Draft recovery row was externalized cleanly and hydrates back to full content
+        val rawDraft = db.draftRecoveryDao().getByNoteId("draft-oversized")
+        assertNotNull(rawDraft)
+        assertTrue(NoteBodyStorage.isPointer(rawDraft!!.contentRaw))
+        val hydratedDraft = noteRepository.getLatestCrashDraft()
+        assertNotNull(hydratedDraft)
+        assertEquals(hugeDraftContent, hydratedDraft!!.contentRaw)
+
+        // Oversized annotation was trimmed safely
+        val repairedAnn = db.aiAnnotationDao().getForNote(noteId).single()
+        assertEquals(4000, repairedAnn.quoteText.length)
+        assertEquals(400, repairedAnn.prefixContext.length)
+        assertEquals(400, repairedAnn.suffixContext.length)
+        assertEquals(4000, repairedAnn.comment.length)
+
+        // Oversized search_index_meta row was deleted, and rebuildSearchIndex stays cleanly bounded
+        searchRepository.rebuildSearchIndex()
+        val ftsHits = db.searchDao().searchFts(ChineseTokenizer.buildFtsQuery("超长"), includePrivateOnly = false)
+        assertEquals(listOf(noteId), ftsHits.map { it.itemId })
+    }
+
+    @Test
+    fun saveNote_3MbAiChat_externalizesSafelyPreservesCountsHandlesPointerMetadataUpdateAndCleansUpOnHardDelete() = runBlocking {
+        val now = 1_760_000_000_000L
+        val noteId = "saved-3mb-ai-chat"
+        val unit = "### Section\n这是一段用于验证 3MB 超长对话落盘外置存储的测试正文 with English words 12345.\n\n"
+        val builder = StringBuilder(3_200_000)
+        while (builder.toString().toByteArray(Charsets.UTF_8).size < 3_050_000) {
+            repeat(500) { builder.append(unit) }
+        }
+        val content3Mb = builder.toString()
+        val contentUtf8Bytes = content3Mb.toByteArray(Charsets.UTF_8).size
+        assertTrue("Expected content >= 3 MB UTF-8, was $contentUtf8Bytes", contentUtf8Bytes >= 3_000_000)
+
+        val expectedSha256 = RichDocConverter.sha256(content3Mb)
+        val expectedPlain = RichDocConverter.extractPlainText(NoteType.AI_CHAT, content3Mb)
+        val expectedPlainChars = expectedPlain.length
+        val expectedNonWs = expectedPlain.count { !it.isWhitespace() }
+
+        val saved = noteRepository.saveNote(
+            Note(
+                id = noteId,
+                type = NoteType.AI_CHAT,
+                title = "3MB AI 对话",
+                contentRaw = content3Mb,
+                aiModelTag = "Claude",
+                createdAt = now,
+                updatedAt = now
+            )
+        )
+        assertEquals(expectedSha256, RichDocConverter.sha256(saved.contentRaw))
+        assertTrue(saved.plainText.length <= NoteBodyStorage.MAX_SQLITE_PLAIN_TEXT_CHARS)
+
+        // Inspect SQLite row directly: must be a pointer + bounded plainText well under 250 KB
+        val dbRow = db.noteDao().getById(noteId)
+        assertNotNull(dbRow)
+        assertTrue(NoteBodyStorage.isPointer(dbRow!!.contentRaw))
+        val sqliteRowBytes = dbRow.contentRaw.toByteArray(Charsets.UTF_8).size +
+            dbRow.plainText.toByteArray(Charsets.UTF_8).size
+        assertTrue("Expected SQLite row < 250 KB, was $sqliteRowBytes", sqliteRowBytes < 250_000)
+
+        // Accurate char / non-whitespace count estimation from pointer metadata
+        assertEquals(
+            expectedPlainChars,
+            NoteBodyStorage.estimatePlainCharCount(dbRow.contentRaw, dbRow.plainText)
+        )
+        assertEquals(
+            expectedNonWs,
+            NoteBodyStorage.estimateNonWhitespaceCount(dbRow.contentRaw, dbRow.plainText)
+        )
+
+        // Simulate metadata update passing a lightweight list-item Note whose contentRaw is still a pointer
+        val listNote = noteRepository.observeAiChats().first().single { it.id == noteId }
+        assertTrue("List flow must stay lightweight with pointer", NoteBodyStorage.isPointer(listNote.contentRaw))
+        val updated = noteRepository.saveNote(
+            listNote.copy(title = "3MB AI 对话（已置顶）", isPinned = true)
+        )
+        assertEquals("3MB AI 对话（已置顶）", updated.title)
+        assertTrue(updated.isPinned)
+        assertEquals(expectedSha256, RichDocConverter.sha256(updated.contentRaw))
+
+        // Re-reading from repository must still return the exact uncorrupted 3 MB content
+        val reloaded = noteRepository.getNote(noteId)
+        assertNotNull(reloaded)
+        assertEquals(expectedSha256, RichDocConverter.sha256(reloaded!!.contentRaw))
+
+        // External body file must exist on disk and be removed on hardDelete
+        val bodyFile = File(File(context.filesDir, "note_bodies"), "note_$noteId.body")
+        assertTrue("Expected external body file to exist", bodyFile.exists())
+
+        noteRepository.hardDelete(listOf(noteId))
+        assertFalse("Expected external body file to be deleted on hardDelete", bodyFile.exists())
+        assertNull(noteRepository.getNote(noteId))
+
+        // Path traversal pointer must be strictly rejected
+        assertEquals("", NoteBodyStorage.resolveContentFromContext(context, "${NoteBodyStorage.BODY_FILE_PREFIX}../etc/passwd"))
+        assertEquals("", NoteBodyStorage.resolveContentFromContext(context, "${NoteBodyStorage.BODY_FILE_PREFIX}sub/file.body"))
+    }
+
+    @Test
+    fun localBackupManager_exportAndRestoreZip_roundTripsExternalizedLargeAiChatSafely() = runBlocking {
+        val now = 1_760_000_000_000L
+        val noteId = "backup-large-ai-chat"
+        val tailMarker = "BACKUP_ROUNDTRIP_TAIL_MARKER_88123"
+        val largeContent = ("# 大型对话导出\n这是一段用于备份导出和恢复测试的对话内容，包含中文与 Markdown。\n").repeat(8_000) +
+            "\n" + tailMarker
+        assertTrue(largeContent.toByteArray(Charsets.UTF_8).size > 400_000)
+        val expectedSha256 = RichDocConverter.sha256(largeContent)
+
+        noteRepository.saveNote(
+            Note(
+                id = noteId,
+                type = NoteType.AI_CHAT,
+                title = "大型备份测试对话",
+                contentRaw = largeContent,
+                aiModelTag = "Gemini",
+                createdAt = now,
+                updatedAt = now
+            )
+        )
+        assertTrue(NoteBodyStorage.isPointer(db.noteDao().getById(noteId)!!.contentRaw))
+
+        val json = DataModule.provideJson()
+        val mediaStorage = MediaStorageManager(context, db.mediaAssetDao(), json)
+        val backupManager = LocalBackupManager(
+            context = context,
+            database = db,
+            mediaStorage = mediaStorage,
+            searchRepository = searchRepository,
+            reminderScheduler = reminderScheduler,
+            bodyStorage = bodyStorage,
+            json = json
+        )
+
+        // 1. Export full ZIP and confirm data.json contains real content, never internal pointers
+        val fullZipOut = ByteArrayOutputStream()
+        val exportedCount = backupManager.exportFullZip(fullZipOut)
+        assertEquals(1, exportedCount)
+        val fullZipBytes = fullZipOut.toByteArray()
+
+        var dataJsonText = ""
+        ZipInputStream(ByteArrayInputStream(fullZipBytes)).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                if (entry.name == "data.json") {
+                    dataJsonText = zis.readBytes().toString(Charsets.UTF_8)
+                }
+                zis.closeEntry()
+                entry = zis.nextEntry
+            }
+        }
+        assertFalse("Exported backup JSON must never contain internal body pointers", dataJsonText.contains(NoteBodyStorage.BODY_FILE_PREFIX))
+        assertTrue("Exported backup JSON must contain full note text", dataJsonText.contains(tailMarker))
+
+        // 2. Pure Markdown ZIP export must also resolve full content cleanly
+        val mdZipOut = ByteArrayOutputStream()
+        backupManager.exportPureMarkdownZip(mdZipOut)
+        var mdText = ""
+        ZipInputStream(ByteArrayInputStream(mdZipOut.toByteArray())).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                if (entry.name.endsWith(".md")) {
+                    mdText = zis.readBytes().toString(Charsets.UTF_8)
+                }
+                zis.closeEntry()
+                entry = zis.nextEntry
+            }
+        }
+        assertFalse(mdText.contains(NoteBodyStorage.BODY_FILE_PREFIX))
+        assertEquals(largeContent, mdText)
+
+        // 3. Delete note & body file completely, then restore from ZIP
+        noteRepository.hardDelete(listOf(noteId))
+        assertNull(db.noteDao().getById(noteId))
+
+        val restoredCount = backupManager.restoreFromZip(ByteArrayInputStream(fullZipBytes))
+        assertEquals(1, restoredCount)
+
+        // Restored SQLite row must remain safely externalized & bounded
+        val restoredEntity = db.noteDao().getById(noteId)
+        assertNotNull(restoredEntity)
+        assertTrue(NoteBodyStorage.isPointer(restoredEntity!!.contentRaw))
+        val restoredRowBytes = restoredEntity.contentRaw.toByteArray(Charsets.UTF_8).size +
+            restoredEntity.plainText.toByteArray(Charsets.UTF_8).size
+        assertTrue("Restored SQLite row must be < 250 KB, was $restoredRowBytes", restoredRowBytes < 250_000)
+
+        // Restored note via NoteRepository must match original full content byte-for-byte
+        val restoredNote = noteRepository.getNote(noteId)
+        assertNotNull(restoredNote)
+        assertEquals(expectedSha256, RichDocConverter.sha256(restoredNote!!.contentRaw))
+        assertEquals(largeContent, restoredNote.contentRaw)
+    }
+
+    @Test
+    fun crashLogStore_installWriteReadAndClear_roundTripWith32KbCap() {
+        CrashLogStore.clearLastCrash(context)
+        assertNull(CrashLogStore.readLastCrash(context))
+
+        val originalHandler = Thread.getDefaultUncaughtExceptionHandler()
+        var delegatedThrowable: Throwable? = null
+        try {
+            Thread.setDefaultUncaughtExceptionHandler { _, t -> delegatedThrowable = t }
+            CrashLogStore.install(context, versionName = "0.1.4", versionCode = 5)
+            // Calling install twice must not nest duplicate handlers
+            CrashLogStore.install(context, versionName = "0.1.4", versionCode = 5)
+
+            val installedHandler = Thread.getDefaultUncaughtExceptionHandler()
+            assertNotNull(installedHandler)
+
+            val hugeError = IllegalStateException("SimulatedCursorWindowBoom: " + "X".repeat(60_000))
+            installedHandler!!.uncaughtException(Thread.currentThread(), hugeError)
+
+            assertEquals(hugeError, delegatedThrowable)
+
+            val crashLog = CrashLogStore.readLastCrash(context)
+            assertNotNull(crashLog)
+            assertTrue(crashLog!!.contains("0.1.4"))
+            assertTrue(crashLog.contains("5"))
+            assertTrue(crashLog.contains("SimulatedCursorWindowBoom"))
+            assertTrue(
+                "Crash log must be capped to <= 32 KB, was ${crashLog.toByteArray(Charsets.UTF_8).size}",
+                crashLog.toByteArray(Charsets.UTF_8).size <= 32 * 1024
+            )
+
+            CrashLogStore.clearLastCrash(context)
+            assertNull(CrashLogStore.readLastCrash(context))
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(originalHandler)
+        }
     }
 }

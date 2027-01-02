@@ -13,6 +13,12 @@
   let isPinchingCode = false;
   let codeZoomToastEl = null;
   let codeZoomToastTimer = null;
+  let currentReaderZoom = 1.0;
+  let isPinchingReader = false;
+  let readerPinchBound = false;
+  let readerZoomResetBtnEl = null;
+  let contentImages = [];
+  let largeImageTokenSeq = 0;
 
   let renderOptions = {
     highlightQuotedText: true,
@@ -28,6 +34,10 @@
 
   const CODE_SCALE_MIN = 0.65;
   const CODE_SCALE_MAX = 1.85;
+  const READER_ZOOM_MIN = 0.70;
+  const READER_ZOOM_MAX = 2.00;
+  const DIRECT_IMAGE_BRIDGE_LIMIT = 120000;
+  const LARGE_IMAGE_CHUNK_SIZE = 131072;
 
   function uiText(zh, en) {
     return renderOptions.lang === 'en' ? en : zh;
@@ -161,6 +171,216 @@
     }
   }
 
+  function clampReaderZoom(scale, livePinch) {
+    const num = Number(scale);
+    if (!Number.isFinite(num)) return 1.0;
+    const clamped = Math.min(READER_ZOOM_MAX, Math.max(READER_ZOOM_MIN, num));
+    if (livePinch) {
+      return Math.round(clamped * 1000) / 1000;
+    }
+    const snapped = Math.round(clamped * 20) / 20;
+    return Math.min(READER_ZOOM_MAX, Math.max(READER_ZOOM_MIN, snapped));
+  }
+
+  function ensureReaderZoomResetBtn() {
+    if (readerZoomResetBtnEl && document.body && document.body.contains(readerZoomResetBtnEl)) {
+      return readerZoomResetBtnEl;
+    }
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'reader-zoom-reset-btn';
+    btn.setAttribute('aria-label', uiText('重置正文缩放', 'Reset zoom'));
+    btn.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      applyReaderZoom(1.0, false);
+      showCodeZoomToast(1.0, 900);
+    });
+    if (document.body) {
+      document.body.appendChild(btn);
+    }
+    readerZoomResetBtnEl = btn;
+    return btn;
+  }
+
+  function updateReaderZoomResetButton(scale) {
+    const show = Math.abs(scale - 1.0) >= 0.03;
+    if (!show && !readerZoomResetBtnEl) return;
+    const btn = ensureReaderZoomResetBtn();
+    if (show) {
+      btn.textContent = Math.round(scale * 100) + '% ↺';
+      btn.classList.add('visible');
+    } else {
+      btn.classList.remove('visible');
+    }
+  }
+
+  function applyReaderZoom(scale, livePinch) {
+    const finalScale = clampReaderZoom(scale, !!livePinch);
+    currentReaderZoom = finalScale;
+    document.documentElement.style.setProperty('--reader-zoom', String(finalScale));
+    updateReaderZoomResetButton(finalScale);
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(function () {
+        if (root) {
+          root.querySelectorAll('.code-card').forEach(updateCodeScrollFade);
+        }
+      });
+    }
+  }
+
+  function isTouchTargetInsideCodePre(target) {
+    return !!(target && typeof target.closest === 'function' && target.closest('.code-card pre'));
+  }
+
+  function bindReaderBodyPinchZoom() {
+    if (readerPinchBound) return;
+    readerPinchBound = true;
+
+    let pinchActive = false;
+    let startDist = 0;
+    let startZoom = 1.0;
+
+    document.addEventListener('touchstart', function (ev) {
+      if (!ev.touches || ev.touches.length !== 2 || isPinchingCode) return;
+      const t0 = ev.touches[0];
+      const t1 = ev.touches[1];
+      if (
+        isTouchTargetInsideCodePre(ev.target) ||
+        isTouchTargetInsideCodePre(t0 && t0.target) ||
+        isTouchTargetInsideCodePre(t1 && t1.target)
+      ) {
+        return;
+      }
+      const dist = touchDistance(t0, t1);
+      if (dist > 4) {
+        pinchActive = true;
+        isPinchingReader = true;
+        startDist = dist;
+        startZoom = currentReaderZoom;
+        ev.preventDefault();
+        showCodeZoomToast(startZoom, 0);
+      }
+    }, { passive: false });
+
+    document.addEventListener('touchmove', function (ev) {
+      if (!pinchActive || isPinchingCode || !ev.touches || ev.touches.length !== 2) return;
+      ev.preventDefault();
+      const dist = touchDistance(ev.touches[0], ev.touches[1]);
+      if (startDist > 0) {
+        const nextZoom = Math.min(READER_ZOOM_MAX, Math.max(READER_ZOOM_MIN, startZoom * (dist / startDist)));
+        applyReaderZoom(nextZoom, true);
+        showCodeZoomToast(nextZoom, 0);
+      }
+    }, { passive: false });
+
+    function endReaderPinch(ev) {
+      if (pinchActive && (!ev.touches || ev.touches.length < 2)) {
+        pinchActive = false;
+        isPinchingReader = false;
+        const snapped = clampReaderZoom(currentReaderZoom, false);
+        applyReaderZoom(snapped, false);
+        showCodeZoomToast(snapped, 900);
+      }
+    }
+
+    document.addEventListener('touchend', endReaderPinch, { passive: true });
+    document.addEventListener('touchcancel', endReaderPinch, { passive: true });
+  }
+
+  function sendImageToAndroid(idx) {
+    const i = Number(idx);
+    if (!Number.isInteger(i) || i < 0 || i >= contentImages.length) return;
+    const img = contentImages[i];
+    if (!img) return;
+    const rawSrc = String(img.getAttribute('src') || img.currentSrc || '').trim();
+    if (!rawSrc) return;
+    const alt = String(img.getAttribute('alt') || img.getAttribute('title') || '').trim();
+    const total = contentImages.length;
+    const bridge = window.AndroidBridge;
+    if (!bridge) return;
+
+    if (rawSrc.length <= DIRECT_IMAGE_BRIDGE_LIMIT) {
+      if (typeof bridge.onImageClicked === 'function') {
+        bridge.onImageClicked(i, total, alt, rawSrc);
+      }
+      return;
+    }
+
+    if (
+      typeof bridge.beginLargeImage === 'function' &&
+      typeof bridge.appendLargeImageChunk === 'function' &&
+      typeof bridge.finishLargeImage === 'function'
+    ) {
+      const token = 'img_' + Date.now() + '_' + (++largeImageTokenSeq);
+      bridge.beginLargeImage(token);
+      for (let offset = 0; offset < rawSrc.length; offset += LARGE_IMAGE_CHUNK_SIZE) {
+        bridge.appendLargeImageChunk(token, rawSrc.slice(offset, offset + LARGE_IMAGE_CHUNK_SIZE));
+      }
+      bridge.finishLargeImage(token, i, total, alt);
+    } else if (typeof bridge.onImageClicked === 'function') {
+      bridge.onImageClicked(i, total, alt, rawSrc);
+    }
+  }
+
+  function bindImageInteractions() {
+    contentImages = [];
+    if (!root) return;
+    const imgs = root.querySelectorAll('img');
+    imgs.forEach(function (img) {
+      if (img.closest && img.closest('.mermaid-card')) return;
+      const rawSrc = String(img.getAttribute('src') || img.currentSrc || '').trim();
+      if (!rawSrc) return;
+
+      const idx = contentImages.length;
+      contentImages.push(img);
+
+      img.dataset.imgIdx = String(idx);
+      img.classList.add('md-zoomable-img');
+      if (!/^data:/i.test(rawSrc)) {
+        img.setAttribute('loading', 'lazy');
+      }
+
+      if (!img.dataset.imgBound) {
+        img.dataset.imgBound = '1';
+
+        img.addEventListener('error', function () {
+          img.classList.add('md-img-error');
+          if (!img.dataset.errorBadgeAdded && img.parentNode) {
+            img.dataset.errorBadgeAdded = '1';
+            const badge = document.createElement('span');
+            badge.className = 'md-img-error-badge';
+            badge.textContent = uiText('图片加载失败 · 点击查看详情', 'Image failed to load · Tap to inspect');
+            badge.addEventListener('click', function (ev) {
+              const sel = window.getSelection();
+              if (sel && sel.toString().trim().length > 0) return;
+              ev.stopPropagation();
+              ev.preventDefault();
+              sendImageToAndroid(idx);
+            });
+            img.parentNode.insertBefore(badge, img.nextSibling);
+          }
+        });
+
+        img.addEventListener('load', function () {
+          img.classList.remove('md-img-error');
+          const next = img.nextSibling;
+          if (next && next.nodeType === 1 && next.classList && next.classList.contains('md-img-error-badge')) {
+            next.remove();
+            delete img.dataset.errorBadgeAdded;
+          }
+        });
+
+        img.addEventListener('click', function (ev) {
+          const sel = window.getSelection();
+          if (sel && sel.toString().trim().length > 0) return;
+          ev.stopPropagation();
+          ev.preventDefault();
+          sendImageToAndroid(idx);
+        });
+      }
+    });
+  }
+
   /**
    * Splits highlight.js HTML into safe per-line HTML strings while preserving open <span> tags
    * across multi-line tokens (comments, template strings, etc.).
@@ -205,10 +425,10 @@
 
     let highlighted = escapeHtml(rawCode);
     try {
-      if (window.hljs) {
+      if (window.hljs && rawCode.length <= 120000) {
         if (lang && window.hljs.getLanguage(lang)) {
           highlighted = window.hljs.highlight(rawCode, { language: lang, ignoreIllegals: true }).value;
-        } else {
+        } else if (rawCode.length <= 40000) {
           highlighted = window.hljs.highlightAuto(rawCode).value;
         }
       }
@@ -1173,9 +1393,13 @@
       }
     });
 
+    const MAX_QUOTE_TEXT_NODES = 4000;
     const candidates = [];
     let n;
-    while ((n = walker.nextNode())) candidates.push(n);
+    while ((n = walker.nextNode())) {
+      candidates.push(n);
+      if (candidates.length >= MAX_QUOTE_TEXT_NODES) break;
+    }
 
     for (const tn of candidates) {
       const val = tn.nodeValue;
@@ -1332,7 +1556,7 @@
   // ---------------------------------------------------------------------------
 
   const SKIP_HIGHLIGHT_SELECTOR =
-    'script, style, svg, .mermaid-card, .code-header, .thinking-header, .fold-toggle, .role-pill, .katex-mathml, .code-ln, .code-zoom-toast';
+    'script, style, svg, .mermaid-card, .code-header, .thinking-header, .fold-toggle, .role-pill, .katex-mathml, .code-ln, .code-zoom-toast, .reader-zoom-reset-btn, .md-img-error-badge';
 
   const BLOCK_BOUNDARY_SELECTOR =
     'p, li, div, h1, h2, h3, h4, h5, h6, blockquote, tr, td, th, pre, section, article, dt, dd';
@@ -1753,6 +1977,7 @@
   });
 
   document.addEventListener('touchend', function () {
+    if (isPinchingCode || isPinchingReader) return;
     clearTimeout(touchSelTimer);
     touchSelTimer = setTimeout(function () {
       const sel = window.getSelection();
@@ -1875,10 +2100,50 @@
       applyCodeFontScale(scale, false, false);
     },
 
+    setReaderZoom: function (scale) {
+      applyReaderZoom(scale, false);
+    },
+
+    resetReaderZoom: function () {
+      applyReaderZoom(1.0, false);
+    },
+
+    requestImageAtIndex: function (idx) {
+      sendImageToAndroid(idx);
+    },
+
+    renderFromBridge: function (annotationsJson, initialProgress) {
+      let fullMarkdown = '';
+      try {
+        const bridge = window.AndroidBridge;
+        if (bridge && typeof bridge.getPendingMarkdownLength === 'function' && typeof bridge.getPendingMarkdownSlice === 'function') {
+          const totalLen = Number(bridge.getPendingMarkdownLength()) || 0;
+          if (totalLen > 0) {
+            const chunkSize = 131072;
+            const parts = [];
+            for (let offset = 0; offset < totalLen; offset += chunkSize) {
+              const slice = bridge.getPendingMarkdownSlice(offset, chunkSize);
+              if (typeof slice === 'string' && slice.length > 0) {
+                parts.push(slice);
+              } else {
+                break;
+              }
+            }
+            fullMarkdown = parts.join('');
+          }
+        } else if (bridge && typeof bridge.getPendingMarkdown === 'function') {
+          fullMarkdown = String(bridge.getPendingMarkdown() || '');
+        }
+      } catch (e) {
+        // fallback safely to whatever was read
+      }
+      this.render(fullMarkdown, annotationsJson, initialProgress);
+    },
+
     render: function (markdownText, annotationsJson, initialProgress) {
       window.__creaminiRenderReady = false;
       mermaidCounter = 0;
-      lastRenderedMarkdown = markdownText || '';
+      lastRenderedMarkdown = typeof markdownText === 'string' ? markdownText : String(markdownText || '');
       try {
         cachedAnnotations = annotationsJson ? JSON.parse(annotationsJson) : [];
       } catch (e) {
@@ -1887,24 +2152,53 @@
 
       document.body.classList.toggle('code-wrap-lines', !!renderOptions.codeWrapLines);
 
-      const pre = preprocessMarkdown(lastRenderedMarkdown);
-      const rawHtml = md.render(pre.text);
-      root.innerHTML = hydratePlaceholders(rawHtml, pre.mathPlaceholders, pre.detailsPlaceholders);
-      structureSectionsAndToc();
-      enhanceTaskLists();
-      bindThinkingCards();
-      applyQuoteHighlighting();
-      bindCopyButtons();
-      bindCodeBlockZoom();
-      applyCodeFontScale(renderOptions.codeFontScale, false, false);
-      applyAnnotations(cachedAnnotations);
-      renderMermaidDiagrams();
+      let mermaidHandledReady = false;
+      try {
+        try {
+          const pre = preprocessMarkdown(lastRenderedMarkdown);
+          const rawHtml = md.render(pre.text);
+          root.innerHTML = hydratePlaceholders(rawHtml, pre.mathPlaceholders, pre.detailsPlaceholders);
+        } catch (renderErr) {
+          root.innerHTML = '<pre style="white-space:pre-wrap;word-break:break-word;">' + escapeHtml(lastRenderedMarkdown) + '</pre>';
+        }
 
-      if (typeof initialProgress === 'number' && initialProgress > 0.01) {
-        setTimeout(function () {
-          const maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
-          window.scrollTo(0, Math.round(maxScroll * initialProgress));
-        }, 120);
+        try { structureSectionsAndToc(); } catch (e) { /* ignore */ }
+        try { enhanceTaskLists(); } catch (e) { /* ignore */ }
+        try { bindThinkingCards(); } catch (e) { /* ignore */ }
+        if (lastRenderedMarkdown.length <= 350000) {
+          try { applyQuoteHighlighting(); } catch (e) { /* ignore */ }
+        }
+        try { bindCopyButtons(); } catch (e) { /* ignore */ }
+        try { bindCodeBlockZoom(); } catch (e) { /* ignore */ }
+        try { bindReaderBodyPinchZoom(); } catch (e) { /* ignore */ }
+        try { bindImageInteractions(); } catch (e) { /* ignore */ }
+        try { applyCodeFontScale(renderOptions.codeFontScale, false, false); } catch (e) { /* ignore */ }
+        try { applyAnnotations(cachedAnnotations); } catch (e) { /* ignore */ }
+
+        try {
+          const maybePromise = renderMermaidDiagrams();
+          mermaidHandledReady = true;
+          if (maybePromise && typeof maybePromise.catch === 'function') {
+            maybePromise.catch(function () {
+              window.__creaminiRenderReady = true;
+            });
+          }
+        } catch (e) {
+          window.__creaminiRenderReady = true;
+        }
+
+        if (typeof initialProgress === 'number' && initialProgress > 0.01) {
+          setTimeout(function () {
+            const maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+            window.scrollTo(0, Math.round(maxScroll * initialProgress));
+          }, 120);
+        }
+      } catch (e) {
+        window.__creaminiRenderReady = true;
+      } finally {
+        if (!mermaidHandledReady) {
+          window.__creaminiRenderReady = true;
+        }
       }
     },
 
